@@ -28,10 +28,12 @@ database (db_init) and a live one end up identical.
       dish_ingredient_usage   expected vs actual per ticket dish and stock item
   M11 New stock item list for the Purchases team (catalogue.py)
   M12 Starter recipes for the demo menu (dishes with no recipe yet)
+  M13 Stock each branch uses (branch_stock.is_tracked): only those items get low-stock alerts
 """
 from __future__ import annotations
 
 import logging
+from datetime import datetime, timedelta, timezone
 
 from .db import Db, now_iso
 
@@ -372,6 +374,19 @@ def ingredient_catalogue(db: Db) -> None:
                 log.warning("seer: %s recipe line(s) still use the retired stock item %r; change them in the recipe", n, old)
 
 
+def stock_tracking(db: Db) -> None:
+    """M13 Each branch chooses the stock it uses: only those items get low-stock alerts (branch_stock.is_tracked).
+    When the column arrives, items a branch already has or bought in the last 120 days count as used there; a new
+    or empty branch tracks nothing until its manager chooses."""
+    if "is_tracked" in _columns(db, "branch_stock"):
+        return
+    _add_column(db, "branch_stock", "is_tracked", "boolean NOT NULL DEFAULT false", "INTEGER NOT NULL DEFAULT 0")
+    since = (datetime.now(timezone.utc) - timedelta(days=120)).date().isoformat()
+    db.execute("""UPDATE branch_stock SET is_tracked = ? WHERE on_hand > 0 OR EXISTS (
+                    SELECT 1 FROM purchase p WHERE p.branch_id = branch_stock.branch_id AND p.item_id = branch_stock.item_id
+                    AND p.deleted_at IS NULL AND p.business_date >= ?)""", (True, since))
+
+
 def starter_recipes(db: Db) -> None:
     """M12 Starter recipes for the demo menu, only for dishes that have no recipe yet (catalogue.STARTER_RECIPES)."""
     from . import catalogue as cat
@@ -402,6 +417,7 @@ def migrate() -> None:
             kitchen_usage(db)
             ingredient_catalogue(db)
             starter_recipes(db)
+            stock_tracking(db)
     except Exception:
         log.exception("seer: migration failed")
         raise

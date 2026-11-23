@@ -176,7 +176,10 @@ def apply_stock(db: Db, actor: Actor, branch_id: str, item_id: str, qty: Decimal
     db.update("branch_stock", {"branch_id": branch_id, "item_id": item_id}, changes)
     db.insert("stock_movement", {"id": new_id("sm"), "org_id": actor.org_id, "branch_id": branch_id, "item_id": item_id,
                                  "qty_delta": qty, "unit_cost": unit_cost, "kind": kind, "created_by": actor.user_id, **refs})
-    reorder = D(db.scalar("SELECT reorder_point FROM branch_stock WHERE branch_id = ? AND item_id = ?", (branch_id, item_id)))
+    bs = db.one("SELECT reorder_point, is_tracked FROM branch_stock WHERE branch_id = ? AND item_id = ?", (branch_id, item_id)) or {}
+    reorder = D(bs.get("reorder_point") or 0)
+    if not bs.get("is_tracked"):
+        return new                                 # this branch doesn't use the item: no low-stock alert
     crossed = qty < 0 and new <= reorder < on_hand
     if crossed or (alert and qty < 0 and reorder > 0 and new <= reorder):   # → Manager's LOW STOCK alert
         payload: dict[str, Any] = {"itemId": item_id, "onHand": str(new), "reorderPoint": str(reorder)}
@@ -490,7 +493,7 @@ def record_ingredient_use(db: Db, actor: Actor, ticket: dict, usage: list[dict])
     warnings = []
     for item_id in touched:
         s = db.one("""SELECT b.on_hand, b.reorder_point, i.name_key, i.custom_name, i.unit_code FROM branch_stock b
-                      JOIN inventory_item i ON i.id = b.item_id WHERE b.branch_id = ? AND b.item_id = ?""", (ticket["branch_id"], item_id))
+                      JOIN inventory_item i ON i.id = b.item_id WHERE b.branch_id = ? AND b.item_id = ? AND b.is_tracked""", (ticket["branch_id"], item_id))
         if not s:
             continue
         on_hand, reorder = D(s["on_hand"]), D(s["reorder_point"])
@@ -903,6 +906,30 @@ def log_purchase(db: Db, actor: Actor, branch_id: str, item_id: str, quantity: A
 
 
 # ---------- restock minimums: the low-stock alert fires at or below them ----------
+
+def set_tracked(db: Db, actor: Actor, branch_id: str, item_ids: list[str]) -> list[str]:
+    """The stock this branch uses: exactly these items get low-stock alerts (the rest are switched off)."""
+    want = set(item_ids)
+    known = {r["id"] for r in db.all("SELECT id FROM inventory_item WHERE org_id = ? AND deleted_at IS NULL", (actor.org_id,))}
+    if want - known:
+        raise NotFound("inventory item not found", item_id=sorted(want - known)[0])
+    have = {r["item_id"]: bool(r["is_tracked"]) for r in db.all("SELECT item_id, is_tracked FROM branch_stock WHERE branch_id = ?", (branch_id,))}
+    on = off = 0
+    for item_id in known:
+        t = item_id in want
+        if item_id not in have:
+            if t:
+                db.insert("branch_stock", {"org_id": actor.org_id, "branch_id": branch_id, "item_id": item_id, "on_hand": 0,
+                                           "reorder_point": 1, "is_tracked": True})
+                on += 1
+        elif have[item_id] != t:
+            db.update("branch_stock", {"branch_id": branch_id, "item_id": item_id}, {"is_tracked": t, "updated_at": now_iso()})
+            on, off = on + t, off + (not t)
+    if on or off:
+        audit(db, actor, "MGR", "stock.tracking", "branch", branch_id, "Stock used here: {n} items ({on} added, {off} removed)",
+              {"n": len(want), "on": on, "off": off}, branch_id=branch_id)
+    return sorted(want)
+
 
 def set_minimums(db: Db, actor: Actor, branch_id: str, items: list[dict]) -> list[dict]:
     """The manager sets the restock minimum (reorder point) of items at this branch. Any value from 0 up."""

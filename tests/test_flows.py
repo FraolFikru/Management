@@ -57,6 +57,7 @@ def migrated(db: Db) -> Db:
         m.kitchen_usage(db)
         m.ingredient_catalogue(db)
         m.starter_recipes(db)
+        m.stock_tracking(db)
     return db
 
 
@@ -223,7 +224,7 @@ def test_waste_dispatch_expense(db: Db) -> None:
     dawit, hanna, meron = who(db, "Dawit Alemu"), who(db, "Hanna Tesfaye"), who(db, "Meron Girma")
     s.log_purchase(db, dawit, BOLE, "tomato", 20, 40, vendor_name="Merkato Fresh Produce")
     s.review_purchase(db, hanna, db.scalar("SELECT id FROM purchase WHERE item_id='tomato'"), "APPROVE")
-    db.update("branch_stock", {"branch_id": BOLE, "item_id": "tomato"}, {"reorder_point": 12})
+    db.update("branch_stock", {"branch_id": BOLE, "item_id": "tomato"}, {"reorder_point": 12, "is_tracked": True})
     try:
         s.log_waste(db, dawit, BOLE, "tomato", 1, "INVENTORY_THEFT")
         raise AssertionError("theft without note accepted")
@@ -484,8 +485,9 @@ def test_ingredients_used_flow(db: Db) -> None:
     meron, kitchen = who(db, "Meron Girma"), who(db, "Tigist Mengistu")
     hanna = who(db, "Hanna Tesfaye")
     for item, have, minimum in (("chicken", 3, 2), ("onion", 10, 2)):
-        if not db.update("branch_stock", {"branch_id": BOLE, "item_id": item}, {"on_hand": have, "reorder_point": minimum}):
-            db.insert("branch_stock", {"org_id": meron.org_id, "branch_id": BOLE, "item_id": item, "on_hand": have, "reorder_point": minimum})
+        if not db.update("branch_stock", {"branch_id": BOLE, "item_id": item}, {"on_hand": have, "reorder_point": minimum, "is_tracked": True}):
+            db.insert("branch_stock", {"org_id": meron.org_id, "branch_id": BOLE, "item_id": item, "on_hand": have, "reorder_point": minimum,
+                                       "is_tracked": True})
     o = s.create_order(db, meron, BOLE, "DINE_IN", [{"menu_item_id": "doro-wat", "quantity": 2}], table_number="4")
     t = s.send_to_kitchen(db, meron, o["id"])
     ing = s.ticket_ingredients(db, kitchen, t["id"])
@@ -616,6 +618,29 @@ def test_reset_keeps_setup_and_one_login(db: Db) -> None:
 test_reset_keeps_setup_and_one_login.own_tx = True    # type: ignore[attr-defined]
 
 
+def test_branch_chooses_its_stock(db: Db) -> None:
+    """Only the stock a branch uses gets low-stock alerts; a new branch uses nothing until its manager chooses."""
+    hanna, kitchen, meron = who(db, "Hanna Tesfaye"), who(db, "Tigist Mengistu"), who(db, "Meron Girma")
+    s.set_tracked(db, hanna, BOLE, ["chicken", "onion"])
+    tracked = {r["item_id"] for r in db.all("SELECT item_id FROM branch_stock WHERE branch_id = ? AND is_tracked", (BOLE,))}
+    assert tracked == {"chicken", "onion"}
+    for item in ("chicken", "garlic"):                   # garlic: not used here
+        if not db.update("branch_stock", {"branch_id": BOLE, "item_id": item}, {"on_hand": 1, "reorder_point": 2}):
+            db.insert("branch_stock", {"org_id": hanna.org_id, "branch_id": BOLE, "item_id": item, "on_hand": 1, "reorder_point": 2})
+    n = len(events(db, "stock.low"))
+    s.apply_stock(db, kitchen, BOLE, "garlic", Decimal("-0.5"), "SALE_DEPLETION", alert={"dish": "x", "orderNumber": "1", "used": "0.5", "unit": "kg"})
+    assert len(events(db, "stock.low")) == n                                  # untracked: no alert
+    s.apply_stock(db, kitchen, BOLE, "chicken", Decimal("-0.5"), "SALE_DEPLETION", alert={"dish": "x", "orderNumber": "1", "used": "0.5", "unit": "pcs"})
+    assert len(events(db, "stock.low")) == n + 1                              # tracked: alert
+    # a branch set up by hand tracks nothing until chosen
+    db.insert("branch", {"id": "br-x", "org_id": hanna.org_id, "code": "XX", "name": "X", "is_active": True, "opened_on": "2026-11-23"})
+    s.setup_branch(db, hanna.org_id, "br-x", "XX", "X")
+    assert db.scalar("SELECT count(*) FROM branch_stock WHERE branch_id = 'br-x' AND is_tracked") == 0
+    s.set_tracked(db, hanna, BOLE, [])                                        # switch everything off
+    assert db.scalar("SELECT count(*) FROM branch_stock WHERE branch_id = ? AND is_tracked", (BOLE,)) == 0
+    fails(lambda: s.set_tracked(db, hanna, BOLE, ["no-such-item"]), s.NotFound)
+
+
 def fails(f, exc) -> None:
     """f must be refused with exc."""
     try:
@@ -629,7 +654,7 @@ TESTS = [test_pos_to_kds_to_zreport, test_purchase_review_bill_withholding, test
          test_hr_attendance_payroll_finance, test_permissions_and_identity, test_restock_manager_to_purchases,
          test_dispatch_from_purchases, test_restock_minimums, test_owners_need_a_second_owner,
          test_ingredients_used_flow, test_new_ingredient_list, test_dispatch_settles_purchases,
-         test_reset_keeps_setup_and_one_login]
+         test_reset_keeps_setup_and_one_login, test_branch_chooses_its_stock]
 
 if __name__ == "__main__":
     failed = 0

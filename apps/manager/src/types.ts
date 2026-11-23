@@ -144,6 +144,8 @@ export interface InventoryItem {
   reorderPoint: number;
   /** live mode: the kitchen's latest "Ingredients used" entry for this item (context for the low-stock alert) */
   lastUse?: { dish: string; orderNumber: string; used: number; unit: string; text: string; at: string };
+  /** this branch uses the item: only these get low-stock alerts (demo data: undefined = all used) */
+  tracked?: boolean;
 }
 
 export type ReviewStatus = "PENDING" | "APPROVED" | "FLAGGED";

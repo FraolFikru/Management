@@ -21,11 +21,11 @@ let note = "";
 let error = "";
 let sending = false;
 
-/** Fill the dialog: every low item, ticked with a suggested amount (unless it was already asked for). */
+/** Fill the dialog: the low items this branch uses, with a suggested amount, NOT ticked: the manager ticks what to buy. */
 export function freshRestock(): void {
   lines = lowStock().map((i) => {
     const open = openRestockFor(i.id);
-    return { itemId: i.id, checked: !open, qty: plain(open ? open.quantity : suggestedOrder(i)) };
+    return { itemId: i.id, checked: false, qty: plain(open ? open.quantity : suggestedOrder(i)) };
   });
   note = "";
   error = "";
