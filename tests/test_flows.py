@@ -591,7 +591,8 @@ def test_reset_keeps_setup_and_one_login(db: Db) -> None:
     assert db.scalar("SELECT count(*) FROM menu_item") == menu and db.scalar("SELECT count(*) FROM inventory_item") == items
     assert db.scalar("SELECT count(*) FROM recipe_component") == recipes and db.scalar("SELECT count(*) FROM vendor") == vendors
     assert db.scalar("SELECT 1 FROM audit_log WHERE action = 'system.reset' AND entity_id = 'reset-test'")
-    assert erase.RESETS == [("reset-2026-11-20b", "fraol.f", True)]
+    assert erase.RESETS == []                                  # done: nothing erases at start any more
+    assert db.scalar("SELECT count(*) FROM audit_log WHERE action IN ('system.erase_demo', 'system.reset')") >= 1
     # the branches went too, with everything that belonged to them; the kept account belongs to no branch
     for t in ("branch", "branch_stock", "stock_location", "dining_table", "menu_item_branch_price", "receipt_config", "auth_session"):
         assert db.scalar(f"SELECT count(*) FROM {t}") == 0, t

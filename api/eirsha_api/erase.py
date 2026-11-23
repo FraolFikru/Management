@@ -32,9 +32,14 @@ HISTORY = [
 
 # One-time resets that run by themselves at the next start (each RUN id only once, recorded in audit_log).
 # 2026-11-20: the owner asked to start again from nothing but the setup, keeping only his own login.
-# The second asks for the branches to go too (they are added again by hand in the Admin app).
-# (run id, account to keep, erase branches too)
-RESETS = [("reset-2026-11-20b", "fraol.f", True)]
+# The second asked for the branches to go too. Both have run: the list is EMPTY so nothing is erased at start any more.
+# (Bug fixed 2026-11-23: each erase wiped the other one's "done" note from the audit log, so they took turns
+# erasing everything at every restart.) Add an entry only for a new, deliberate reset: (run id, keep, branches).
+RESETS: list[tuple[str, str, bool]] = []
+
+# "Already done" notes in the audit log. An erase keeps all of them, and any one of them stops the
+# EIRSHA_ERASE_DEMO_KEEP setting from erasing again.
+MARKERS = ("system.erase_demo", "system.reset")
 
 # Setup that belongs to one branch: removed with the branches (children first).
 BRANCH_SETUP = ["user_branch_role", "receipt_config", "device", "dining_table", "menu_item_branch_price", "branch_stock",
@@ -70,7 +75,10 @@ def erase_demo(db: Db, keep_username: str, marker: tuple[str, str] = ("system.er
         raise ValueError(f"no account with username {keep_username!r}: nothing erased")
     kid = keep["id"]
     counts = {}
+    marks = "', '".join(MARKERS)
     with db.tx():
+        done = db.all(f"""SELECT org_id, module, action, entity_type, entity_id, summary_template, occurred_at
+                           FROM audit_log WHERE action IN ('{marks}')""")
         for t in HISTORY:
             if _has_table(db, t):
                 counts[t] = db.execute(f"DELETE FROM {t}").rowcount
@@ -107,6 +115,8 @@ def erase_demo(db: Db, keep_username: str, marker: tuple[str, str] = ("system.er
             counts["shift_template"] = db.execute("DELETE FROM shift_template WHERE branch_id IS NOT NULL").rowcount
             db.execute("UPDATE branch SET manager_user_id = NULL")
             counts["branch"] = db.execute("DELETE FROM branch").rowcount
+        for m in done:                                   # keep the earlier "already done" notes
+            db.insert("audit_log", {**m, "actor_user_id": kid, "vars": "{}"})
         action, run = marker
         db.insert("audit_log", {"org_id": keep["org_id"], "module": "SYSTEM", "action": action,
                                 "entity_type": "organization", "entity_id": run or keep["org_id"], "actor_user_id": kid,
@@ -121,8 +131,9 @@ def erase_if_requested() -> None:
         return
     db = Db.from_env()
     try:
-        if db.scalar("SELECT 1 FROM audit_log WHERE action = 'system.erase_demo'"):
-            log.warning("eirsha: demo data was already erased; remove EIRSHA_ERASE_DEMO_KEEP")
+        marks = "', '".join(MARKERS)
+        if db.scalar(f"SELECT 1 FROM audit_log WHERE action IN ('{marks}')"):
+            log.warning("eirsha: the data was already erased once; nothing erased. Remove EIRSHA_ERASE_DEMO_KEEP from Render")
             return
         counts = erase_demo(db, keep)
         log.warning("eirsha: demo data erased, kept account %s: %s", keep, {k: v for k, v in counts.items() if v})
