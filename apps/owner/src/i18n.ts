@@ -15,6 +15,9 @@ export const LANGS: { code: Lang; short: string; name: string }[] = [
 type Entry = { am: string; om: string };
 
 const dict: Record<string, Entry> = {
+  "Staff accounts, menu prices, branches and receipts — the Admin app.": { am: "የሰራተኛ መለያዎች፣ የዋጋ ዝርዝሮች፣ ቅርንጫፎች እና ደረሰኞች — የአስተዳዳሪ መተግበሪያ።", om: "Herrega hojjettootaa, gatii nyaataa, dameewwan fi nagahee — appii Bulchiinsaa." },
+  "Paying bills, VAT and reconciliation — Finance.": { am: "ክፍያዎችን መክፈል፣ ተእታ እና ማስታረቅ — ፋይናንስ።", om: "Kaffaltii bilii, VAT fi walsimsiisuu — Faayinaansii." },
+  "Shifts, attendance and payroll — HR.": { am: "ፈረቃዎች፣ መገኘት እና ደመወዝ — የሰው ሀብት።", om: "Shiftii, argama fi mindaa — Qabeenya Namaa." },
   /* Owners page */
   "done at once (there was no other Owner to ask)": { am: "ወዲያውኑ ተፈጽሟል (የሚጠየቅ ሌላ ባለቤት አልነበረም)", om: "battalumatti raawwatame (abbaan qabeenyaa biraa gaafatamu hin turre)" },
   "Add {name} (@{user}) as an Owner": { am: "{name}ን (@{user}) እንደ ባለቤት ጨምር", om: "{name} (@{user}) akka abbaa qabeenyaatti dabali" },

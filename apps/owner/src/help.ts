@@ -32,6 +32,11 @@ export const CONTENT: HelpContent = {
     { who: "Accountant", when: "Bills, VAT and withholding, and the cash reconciliation." },
     { who: "SEER technical support", when: "The server, sign-in for everyone, or data that looks wrong. Send the details from Report a problem." },
   ],
+  notHere: [
+    "Staff accounts, menu prices, branches and receipts — the Admin app.",
+    "Paying bills, VAT and reconciliation — Finance.",
+    "Shifts, attendance and payroll — HR.",
+  ],
 };
 
 export function renderSupport(t: Translate): string {
