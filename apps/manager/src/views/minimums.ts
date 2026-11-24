@@ -4,7 +4,7 @@
 
 import { t, tk, tkAll } from "../i18n";
 import { normalize, parseAmount, plain } from "../format";
-import { db, setMinimums, user } from "../store";
+import { db, isUsed, setMinimums, user } from "../store";
 import { $, esc, icon } from "../ui/dom";
 import { qtyUnit, unitName } from "../ui/shared";
 import { toast } from "../ui/toast";
@@ -29,6 +29,7 @@ const changed = (): { itemId: string; minimum: number }[] => {
 function rows(): string {
   const q = normalize(query.trim());
   const list = db.inventory
+    .filter(isUsed)
     .filter((i) => !q || [...tkAll(i.nameKey), ...i.aliases].some((x) => normalize(x).includes(q)))
     .sort((a, b) => tk(a.nameKey).localeCompare(tk(b.nameKey)));
   if (!list.length) return `<p class="meta">${t("No item matches “{q}”.", { q: esc(query) })}</p>`;
@@ -52,7 +53,8 @@ function saveLabel(): string {
 export function minimumsForm(): string {
   return `
     <form id="minimumsForm" class="form" novalidate>
-      <p class="meta">${t("An item shows as low stock when it is at or below its minimum. Type any amount; 0 turns the alert off for that item.")}</p>
+      <p class="meta">${t("An item shows as low stock when it is at or below its minimum. Type any amount; 0 turns the alert off for that item.")}
+        ${t("Only the stock used at this branch is listed.")} <button type="button" class="link-btn" data-action="tracking-open">${t("Change which stock is used here")}</button></p>
       <div class="field"><label for="minSearch">${t("Find an item")}</label>
         <input id="minSearch" class="input" type="search" autocomplete="off" value="${esc(query)}" placeholder="${t("Search stock, e.g. “tom” for Tomato")}"></div>
       <div id="minRows">${rows()}</div>

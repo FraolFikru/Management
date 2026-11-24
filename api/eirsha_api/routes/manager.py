@@ -73,9 +73,19 @@ def manager_bootstrap(days: int = 31, p: Principal = Depends(require("mgr.dashbo
             for m in db.all("SELECT * FROM v_branch_menu WHERE branch_id = ?", (br,))]
     inventory = [{"id": r["item_id"], "nameKey": r["name_key"], "name": r["custom_name"], "category": r["cost_category_code"],
                   "main": r["main_category_code"], "unit": r["unit_code"], "unitCost": float(r["unit_cost"] or 0),
-                  "currentQuantity": float(r["on_hand"]), "reorderPoint": float(r["reorder_point"])}
-                 for r in db.all("""SELECT v.*, i.custom_name FROM v_branch_stock_status v JOIN inventory_item i ON i.id = v.item_id
+                  "currentQuantity": float(r["on_hand"]), "reorderPoint": float(r["reorder_point"]), "tracked": bool(r["is_tracked"])}
+                 for r in db.all("""SELECT v.*, i.custom_name, bs.is_tracked FROM v_branch_stock_status v JOIN inventory_item i ON i.id = v.item_id
+                                    JOIN branch_stock bs ON bs.branch_id = v.branch_id AND bs.item_id = v.item_id
                                     WHERE v.branch_id = ?""", (br,))]
+    # items with no stock row here yet: listed (not used here) so the manager can choose them
+    have = {x["id"] for x in inventory}
+    for r in db.all("""SELECT i.id, i.name_key, i.custom_name, i.main_category_code, i.unit_code, i.standard_unit_cost, m.cost_category_code
+                       FROM inventory_item i JOIN inventory_main_category m ON m.code = i.main_category_code
+                       WHERE i.org_id = ? AND i.deleted_at IS NULL""", (p.actor.org_id,)):
+        if r["id"] not in have:
+            inventory.append({"id": r["id"], "nameKey": r["name_key"], "name": r["custom_name"], "category": r["cost_category_code"],
+                              "main": r["main_category_code"], "unit": r["unit_code"], "unitCost": float(r["standard_unit_cost"] or 0),
+                              "currentQuantity": 0.0, "reorderPoint": 0.0, "tracked": False})
     # the kitchen's latest "Ingredients used" entry per item: the low-stock card says which dish took it
     for row in s.last_kitchen_use(db, br):
         for x in inventory:
@@ -177,6 +187,17 @@ def put_recipe(menu_item_id: str, body: RecipeIn, p: Principal = Depends(require
         return s.set_recipe(db, p.actor, menu_item_id, [i.model_dump() for i in body.items])
 
 
+class TrackingIn(BaseModel):
+    itemIds: list[str]
+
+
+@router.put("/stock/tracking")
+def set_tracking(body: TrackingIn, p: Principal = Depends(require("mgr.dashboard")), db: Db = Depends(get_db)):
+    """The stock this branch uses: only these items get low-stock alerts."""
+    with db.tx():
+        return s.set_tracked(db, p.actor, branch_of(p), body.itemIds)
+
+
 class MinimumLine(BaseModel):
     itemId: str
     minimum: float = Field(ge=0, le=1_000_000)
@@ -238,7 +259,9 @@ def overview(period: str = "today", shift: str | None = None, p: Principal = Dep
         "waste": db.scalar("SELECT coalesce(sum(loss_value),0) FROM waste_report WHERE branch_id = ? AND business_date BETWEEN ? AND ? AND approval_status = 'APPROVED'", (br, a, b)),
         "expenses": db.scalar("SELECT coalesce(sum(amount),0) FROM expense WHERE branch_id = ? AND business_date BETWEEN ? AND ? AND deleted_at IS NULL", (br, a, b)),
         "queue": db.all("SELECT entity_type, count(*) AS n FROM v_manager_queue WHERE branch_id = ? GROUP BY entity_type", (br,)),
-        "lowStock": db.all("SELECT item_id, name_key, on_hand, reorder_point, unit_code FROM v_branch_stock_status WHERE branch_id = ? AND is_low_stock", (br,)),
+        "lowStock": db.all("""SELECT v.item_id, v.name_key, v.on_hand, v.reorder_point, v.unit_code FROM v_branch_stock_status v
+                              JOIN branch_stock bs ON bs.branch_id = v.branch_id AND bs.item_id = v.item_id
+                              WHERE v.branch_id = ? AND v.is_low_stock AND bs.is_tracked""", (br,)),
         "onShift": db.all("""SELECT a.employee_id, u.full_name, a.shift_code, a.clock_in FROM attendance_record a JOIN app_user u ON u.id = a.employee_id
                              WHERE a.branch_id = ? AND a.status = 'CLOCKED_IN'""", (br,)),
     }

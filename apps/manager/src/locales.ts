@@ -677,4 +677,18 @@ export const UI_STRINGS: Record<string, Entry> = {
   "Approving also approves {n} purchase(s) waiting in Purchases (COGS): +{q}": { am: "ማጽደቅ በግዢዎች (COGS) የሚጠብቁ {n} ግዢ(ዎች)ንም ያጸድቃል፦ +{q}", om: "Raggaasisuun bittaa {n} Bittaa (COGS) keessatti eeggatan illee ni raggaasisa: +{q}" },
   "{n} purchase(s) approved": { am: "{n} ግዢ(ዎች) ጸድቀዋል", om: "Bittaan {n} raggaasifameera" },
   "Stock requests sent by the Purchases team. Approving moves the stock out (and approves that item's purchases still waiting); rejecting needs a reason.": { am: "በግዢ ቡድኑ የተላኩ የክምችት ጥያቄዎች። ማጽደቅ ክምችቱን ያስወጣል (የዚያን ዕቃ የሚጠብቁ ግዢዎችንም ያጸድቃል)፤ ውድቅ ማድረግ ምክንያት ይፈልጋል።", om: "Gaaffiiwwan kuusaa garee bittaatiin ergaman. Raggaasisuun kuusaa baasa (bittaa meeshaa sanaa eeggatan illee ni raggaasisa); diduun sababa barbaada." },
+  /* stock used at this branch */
+  "Stock used at this branch": { am: "በዚህ ቅርንጫፍ የሚጠቀሙት ክምችት", om: "Kuusaa damee kana keessatti itti fayyadamnu" },
+  "Choose the stock this branch uses": { am: "ይህ ቅርንጫፍ የሚጠቀመውን ክምችት ይምረጡ", om: "Kuusaa dameen kun itti fayyadamu filadhu" },
+  "Low-stock alerts only cover the items you choose, so this branch isn't warned about stock it never buys.": { am: "የዝቅተኛ ክምችት ማስጠንቀቂያዎች የሚመርጧቸውን ዕቃዎች ብቻ ይሸፍናሉ፤ ስለዚህ ቅርንጫፉ ፈጽሞ ስለማይገዛው ክምችት አይነገረውም።", om: "Akeekkachiisni kuusaa gadi bu'aa meeshaalee ati filattu qofa haguuga; kanaaf dameen kun waa'ee kuusaa gonkumaa hin bitamnee hin akeekkachiifamu." },
+  "Choose stock": { am: "ክምችት ይምረጡ", om: "Kuusaa filadhu" },
+  "Stock used here ({n})": { am: "እዚህ የሚጠቀሙት ክምችት ({n})", om: "Kuusaa asitti itti fayyadamnu ({n})" },
+  "Tick the stock this branch buys and uses. Only these items get low-stock alerts; you can change the list any time.": { am: "ይህ ቅርንጫፍ የሚገዛውንና የሚጠቀመውን ክምችት ምልክት ያድርጉ። የዝቅተኛ ክምችት ማስጠንቀቂያ የሚያገኙት እነዚህ ዕቃዎች ብቻ ናቸው፤ ዝርዝሩን በማንኛውም ጊዜ መቀየር ይችላሉ።", om: "Kuusaa dameen kun bitee itti fayyadamu mallatteessi. Akeekkachiisa kuusaa gadi bu'aa kan argatan meeshaalee kana qofa; tarree kana yeroo kamiyyuu jijjiiruu dandeessa." },
+  "Tick all": { am: "ሁሉንም ምልክት አድርግ", om: "Hunda mallatteessi" },
+  "Untick all": { am: "የሁሉንም ምልክት አንሳ", om: "Mallattoo hundaa kaasi" },
+  "Save ({n} items)": { am: "አስቀምጥ ({n} ዕቃዎች)", om: "Olkaa'i (meeshaalee {n})" },
+  "Stock used here: {n} items": { am: "እዚህ የሚጠቀሙት ክምችት፦ {n} ዕቃዎች", om: "Kuusaa asitti itti fayyadamnu: meeshaalee {n}" },
+  "{n} items chosen. Low-stock alerts now cover only these.": { am: "{n} ዕቃዎች ተመርጠዋል። የዝቅተኛ ክምችት ማስጠንቀቂያዎች አሁን እነዚህን ብቻ ይሸፍናሉ።", om: "Meeshaaleen {n} filatamaniiru. Akeekkachiisni kuusaa gadi bu'aa amma kanneen qofa haguuga." },
+  "Only the stock used at this branch is listed.": { am: "የተዘረዘረው በዚህ ቅርንጫፍ የሚጠቀሙት ክምችት ብቻ ነው።", om: "Kuusaa damee kana keessatti itti fayyadamnu qofatu tarreeffame." },
+  "Change which stock is used here": { am: "እዚህ የሚጠቀሙትን ክምችት ይቀይሩ", om: "Kuusaa asitti itti fayyadamnu jijjiiri" },
 };

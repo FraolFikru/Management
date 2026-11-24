@@ -7,7 +7,7 @@ import type { PaymentMethod, PaymentSummary } from "../types";
 import { t, tk } from "../i18n";
 import { fmtTime, money, num, pct } from "../format";
 import { COGS_COLOR, COGS_IDS, PAY_COLOR, PAY_IDS } from "../catalog";
-import { db, inPeriod, lowStock, openRestockFor, paymentSummary, pendingDispatches, periodTotals, state, stockLevel, suggestedOrder } from "../store";
+import { db, inPeriod, isUsed, lowStock, needsStockChoice, openRestockFor, paymentSummary, pendingDispatches, periodTotals, state, stockLevel, suggestedOrder } from "../store";
 import { esc, icon } from "../ui/dom";
 import { bar, changePct, chip, compareLabel, dot, empty, metricCard, payName, qtyUnit, shiftSeg } from "../ui/shared";
 import { auditLine } from "./audit";
@@ -50,11 +50,18 @@ const LEVEL_LABEL = { OUT: "Out of stock", CRITICAL: "Critical", LOW: "Low" } as
 
 /** Low-stock warning widget. Rule: currentQuantity <= reorderPoint. Rebuilt on every render from live stock. */
 export function lowStockWidget(limit = 8): string {
+  if (needsStockChoice()) {
+    return `<section class="card stock-choose" aria-labelledby="lowTitle"><div class="card-head"><div><h2 id="lowTitle">${icon("box")} ${t("Choose the stock this branch uses")}</h2>
+      <p>${t("Low-stock alerts only cover the items you choose, so this branch isn't warned about stock it never buys.")}</p></div>
+      <div class="head-actions"><button type="button" class="btn small primary" data-action="tracking-open">${icon("check")} ${t("Choose stock")}</button></div></div></section>`;
+  }
   const low = lowStock();
+  const used = db.inventory.filter(isUsed).length;
+  const usedBtn = `<button type="button" class="btn small" data-action="tracking-open">${icon("box")} ${t("Stock used here ({n})", { n: used })}</button>`;
   if (!low.length) {
     return `<section class="card stock-ok" aria-labelledby="lowTitle"><div class="card-head"><div><h2 id="lowTitle">${icon("check")} ${t("Stock levels OK")}</h2>
       <p>${t("Every item is above its reorder point.")}</p></div>
-      <div class="head-actions"><button type="button" class="btn small" data-action="minimums-open">${icon("sliders")} ${t("Restock minimums")}</button>
+      <div class="head-actions">${usedBtn}<button type="button" class="btn small" data-action="minimums-open">${icon("sliders")} ${t("Restock minimums")}</button>
       <button type="button" class="btn small" data-action="restock-open">${icon("truck")} ${t("Send restock request")}</button></div></div></section>`;
   }
   const out = low.filter((i) => stockLevel(i) === "OUT").length;
@@ -63,7 +70,7 @@ export function lowStockWidget(limit = 8): string {
     <div class="card-head"><div><h2 id="lowTitle">${icon("alert")} ${t("Low stock warning")}</h2>
       <p>${t("{n} items at or below their reorder point", { n: low.length })}${out ? ` · <strong class="bad-text">${t("{n} out of stock", { n: out })}</strong>` : ""}${
         critical ? ` · ${t("{n} critical", { n: critical })}` : ""}</p></div>
-      <div class="head-actions"><button type="button" class="btn small" data-action="minimums-open">${icon("sliders")} ${t("Restock minimums")}</button>
+      <div class="head-actions">${usedBtn}<button type="button" class="btn small" data-action="minimums-open">${icon("sliders")} ${t("Restock minimums")}</button>
       <button type="button" class="btn small primary" data-action="restock-open">${icon("truck")} ${t("Send restock request")}</button></div></div>
     <ul class="low-grid">${low.slice(0, limit).map((i) => {
       const lvl = stockLevel(i);

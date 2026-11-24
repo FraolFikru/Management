@@ -50,7 +50,14 @@ def verify_secret(secret: str, phc: str | None) -> bool:
 
 # ---------------------------------------------------------------- tokens
 
+def default_branch(db: Db, org_id: str) -> str | None:
+    """The branch to open for an account with no home branch (Owner, System Admin): the organisation's first open branch."""
+    return db.scalar("""SELECT id FROM branch WHERE org_id = ? AND deleted_at IS NULL
+                        ORDER BY is_active DESC, opened_on IS NULL, opened_on, id LIMIT 1""", (org_id,))
+
+
 def issue_tokens(db: Db, user: dict, branch_id: str | None, device_id: str | None = None) -> dict:
+    branch_id = branch_id or default_branch(db, user["org_id"])
     refresh = secrets.token_urlsafe(32)
     sid = new_id("ses")
     ttl = DEVICE_PIN_TTL if device_id else REFRESH_TTL
@@ -87,7 +94,7 @@ def current(db: Db = Depends(get_db), authorization: str = Header(...),
         raise HTTPException(401, f"invalid token: {e}") from e
     if db.scalar("SELECT revoked_at FROM auth_session WHERE id = ?", (c["sid"],)):
         raise HTTPException(401, "session revoked")
-    branch = x_branch_id or c.get("br")
+    branch = x_branch_id or c.get("br") or default_branch(db, c["org"])   # signed in before any branch existed
     db.org_id = c["org"]                                  # row-level security tenant for this request
     perms = frozenset(r["permission_code"] for r in db.all(
         """SELECT permission_code FROM v_user_permission

@@ -19,7 +19,7 @@ def period_range(period: str) -> tuple[str, str]:
 def branch_of(p: Principal) -> str:
     if not p.actor.branch_id:
         from fastapi import HTTPException
-        raise HTTPException(400, "X-Branch-Id header required")
+        raise HTTPException(400, "There is no branch yet. Add a branch in the Admin app (Branches → Add branch), then sign in again.")
     return p.actor.branch_id
 
 

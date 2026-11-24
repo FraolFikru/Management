@@ -1212,3 +1212,16 @@ b, strong { font-weight: 600; }
 .low-ctx { display: flex; gap: 4px; align-items: center; color: var(--warn, #d9a35b); font-size: 12px; }
 .low-ctx .ico, .meta.incoming .ico { width: 13px; height: 13px; flex: none; }
 .meta.incoming { display: flex; gap: 4px; align-items: center; }
+
+/* ---------- Stock used at this branch (picker) ---------- */
+.trk-groups { display: grid; gap: 14px; max-height: min(52vh, 520px); overflow-y: auto; padding-right: 4px; }
+.trk-group { border: 1px solid var(--line); border-radius: 12px; padding: 4px 12px 10px; margin: 0; }
+.trk-group legend { display: flex; align-items: center; justify-content: space-between; gap: 10px; width: 100%; padding: 8px 0 4px; font-weight: 600; float: left; }
+.trk-group legend small { font-weight: 400; margin-left: 4px; }
+.trk-list { clear: both; list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 6px; }
+.trk-item { display: flex; align-items: center; gap: 10px; min-height: 44px; padding: 6px 10px; border-radius: 10px; border: 1px solid var(--line); cursor: pointer; }
+.trk-item.on { border-color: var(--text); }
+.trk-item input { width: 18px; height: 18px; flex: none; accent-color: var(--text); }
+.trk-item span { display: flex; flex-direction: column; font-size: 14px; }
+.trk-item small { color: var(--muted); font-size: 12px; }
+.stock-choose { border-color: var(--warn, #d9a35b); }

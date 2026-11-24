@@ -733,15 +733,17 @@ def report(key: str, month: str | None = None, p: Principal = Depends(require_ow
         names = {r["key"]: r["text"] for r in db.all("SELECT key, text FROM i18n_text WHERE lang = 'en' AND (org_id IS NULL OR org_id = ?) ORDER BY org_id IS NOT NULL", (org,))}
         total = 0.0
         for r in db.all("""SELECT br.name AS branch, i.custom_name, i.name_key, i.main_category_code, i.unit_code, i.standard_unit_cost,
-                                  st.on_hand, st.reorder_point, st.last_unit_cost, st.avg_unit_cost
+                                  st.on_hand, st.reorder_point, st.last_unit_cost, st.avg_unit_cost, st.is_tracked
                            FROM branch_stock st JOIN inventory_item i ON i.id = st.item_id JOIN branch br ON br.id = st.branch_id
                            WHERE st.org_id = ? AND i.deleted_at IS NULL ORDER BY br.name, i.main_category_code, i.id""", (org,)):
             on = _f(r["on_hand"])
+            if not r["is_tracked"] and on <= 0:
+                continue                                  # not used at this branch and none there
             cost = _f(r["avg_unit_cost"]) or _f(r["last_unit_cost"]) or _f(r["standard_unit_cost"])
             value = on * cost
             total += value
             reorder = _f(r["reorder_point"])
-            status = "Out of stock" if on <= 0 else "Low" if reorder and on <= reorder else "OK"
+            status = "Out of stock" if on <= 0 else "Low" if r["is_tracked"] and reorder and on <= reorder else "OK"
             rows.append([r["branch"], r["custom_name"] or names.get(r["name_key"], r["name_key"]), names.get(f"main.{r['main_category_code']}", r["main_category_code"]),
                          round(on, 3), r["unit_code"], round(cost, 2), round(value, 2), round(reorder, 3), status])
         rows.append(["Total", "", "", "", "", "", round(total, 2), "", ""])

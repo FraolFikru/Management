@@ -68,6 +68,7 @@ async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
 }
 
 const post = <T>(path: string, body: unknown): Promise<T> => api<T>(path, { method: "POST", body: JSON.stringify(body) });
+const put = <T>(path: string, body: unknown): Promise<T> => api<T>(path, { method: "PUT", body: JSON.stringify(body) });
 
 /* ---------- session ---------- */
 
@@ -149,6 +150,8 @@ export const remote = {
   reopenRestock: (id: string) => post<RestockRequest>(`/manager/restock/${enc(id)}/reopen`, {}),
   listRestock: () => api<RestockRequest[]>("/restock"),
   listDispatches: () => api<DispatchRecord[]>("/manager/dispatches"),
+  /** The stock this branch uses (only these get low-stock alerts). */
+  setTracking: (itemIds: string[]) => put<string[]>("/manager/stock/tracking", { itemIds }),
   /** Restock minimums (the low-stock alert fires at or below them). */
   setMinimums: (items: { itemId: string; minimum: number }[]) =>
     post<{ itemId: string; minimum: number }[]>("/manager/stock/minimums", { items }),

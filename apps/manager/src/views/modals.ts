@@ -14,6 +14,7 @@ import { toast } from "../ui/toast";
 import { rerender, type ActionMap } from "../ui/app";
 import { freshRestock, mountRestock, restockForm } from "./restock";
 import { freshMinimums, minimumsForm, mountMinimums } from "./minimums";
+import { freshTracking, mountTracking, trackingForm } from "./tracking";
 
 const FLAG_REASONS: readonly string[] = ["Price higher than last week", "Receipt missing", "Quantity does not match delivery note", "Wrong item delivered"];
 
@@ -34,6 +35,7 @@ export function openModal(m: Exclude<Modal, null>, from: HTMLElement): void {
   if (m.kind === "waste") w = freshWaste();
   if (m.kind === "restock") freshRestock();
   if (m.kind === "minimums") freshMinimums();
+  if (m.kind === "tracking") freshTracking();
   reason = "";
   reasonText = "";
   renderModal();
@@ -160,12 +162,13 @@ export function renderModal(): void {
   if (!m) { root.innerHTML = ""; return; }
   const title = m.kind === "waste" ? t("Log waste / shrinkage") : m.kind === "restock" ? t("Send restock request")
     : m.kind === "minimums" ? t("Restock minimums")
+    : m.kind === "tracking" ? t("Stock used at this branch")
     : m.kind === "reject" ? t("Reject with Reason") : t("Flag purchase");
   root.innerHTML = `<div class="modal-backdrop" data-action="modal-close"></div>
     <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
       <div class="modal-head"><h2 id="modalTitle">${title}</h2>
         <button type="button" class="btn icon-btn ghost" data-action="modal-close" aria-label="${t("Close")}">${icon("x")}</button></div>
-      ${m.kind === "waste" ? wasteForm() : m.kind === "restock" ? restockForm() : m.kind === "minimums" ? minimumsForm() : reasonForm(m.kind, m.id)}
+      ${m.kind === "waste" ? wasteForm() : m.kind === "restock" ? restockForm() : m.kind === "minimums" ? minimumsForm() : m.kind === "tracking" ? trackingForm() : reasonForm(m.kind, m.id)}
     </div>`;
   document.body.classList.add("modal-open");
   if (m.kind === "waste") {
@@ -177,6 +180,8 @@ export function renderModal(): void {
     mountRestock(renderModal);
   } else if (m.kind === "minimums") {
     mountMinimums();
+  } else if (m.kind === "tracking") {
+    mountTracking();
   } else {
     $<HTMLElement>('[data-action="r-pick"]')?.focus();
   }
@@ -241,7 +246,7 @@ export function submitWaste(): void {
 
 export function submitReason(): void {
   const m = state.modal;
-  if (!m || m.kind === "waste" || m.kind === "restock" || m.kind === "minimums") return;
+  if (!m || m.kind === "waste" || m.kind === "restock" || m.kind === "minimums" || m.kind === "tracking") return;
   const text = reasonText.trim() || (reason ? reason : "");
   if (!text) {
     showErrors({ reason: t("Pick a reason or write one.") }, ["reason"]);

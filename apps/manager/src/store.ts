@@ -26,6 +26,7 @@ export type Modal =
   | { kind: "flag"; id: string }
   | { kind: "restock" }
   | { kind: "minimums" }
+  | { kind: "tracking" }
   | null;
 
 export interface UiState {
@@ -202,7 +203,11 @@ export const item = (id: string): InventoryItem | undefined => db.inventory.find
 export type StockLevel = "OUT" | "CRITICAL" | "LOW" | "OK";
 
 /** The rule: an item needs restocking when currentQuantity <= reorderPoint. */
-export const isLowStock = (i: InventoryItem): boolean => i.currentQuantity <= i.reorderPoint;
+/** Items this branch uses (chosen by the manager). Demo data has no choice: everything counts. */
+export const isUsed = (i: InventoryItem): boolean => i.tracked !== false;
+/** Live: the branch hasn't chosen its stock yet (a new branch): ask before showing any alert. */
+export const needsStockChoice = (): boolean => isLive && db.inventory.length > 0 && !db.inventory.some((i) => i.tracked);
+export const isLowStock = (i: InventoryItem): boolean => isUsed(i) && i.currentQuantity <= i.reorderPoint;
 
 /** OUT = nothing left · CRITICAL = at or below half the reorder point · LOW = at or below the reorder point. */
 export function stockLevel(i: InventoryItem): StockLevel {
@@ -549,6 +554,14 @@ export async function refreshRestock(): Promise<boolean> {
 /* ---------- restock minimums ---------- */
 
 /** Change the restock minimum of these items (instantly here; sent to the backend in live mode). */
+/** The stock this branch uses: only these get low-stock alerts. */
+export function setTracked(ids: string[]): void {
+  const want = new Set(ids);
+  const before = db.inventory.map((i) => [i, i.tracked] as const);
+  for (const i of db.inventory) i.tracked = want.has(i.id);
+  push(() => remote.setTracking([...want]), () => { for (const [i, v] of before) i.tracked = v; });
+}
+
 export function setMinimums(changes: { itemId: string; minimum: number }[]): void {
   const before = changes.map((c) => ({ itemId: c.itemId, minimum: item(c.itemId)?.reorderPoint ?? 0 }));
   for (const c of changes) { const it = item(c.itemId); if (it) it.reorderPoint = c.minimum; }
