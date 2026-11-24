@@ -104,6 +104,8 @@ export interface Bootstrap {
   /** null = this account can't use the HR app */
   role: string | null;
   isOwner?: boolean;
+  /** the signed-in person (the Owner isn't on the staff list) */
+  me?: EmployeeProfile | null;
   /** the signed-in user's branch (shown first) */
   branch: string;
   branches: { id: string; name: string }[];

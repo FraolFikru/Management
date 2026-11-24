@@ -101,10 +101,16 @@ export const db = {
   payroll: seed.payroll,
   leaves: [] as LeaveRequest[],
   availableMonths: [] as string[],
+  /** live: the signed-in person when they aren't on the staff list (the Owner) */
+  me: null as EmployeeProfile | null,
 };
 
 export const employee = (id: string): EmployeeProfile | undefined => db.employees.find((e) => e.id === id);
-export const user = (): EmployeeProfile => employee(state.userId) ?? db.employees[0];
+export const user = (): EmployeeProfile => {
+  const e = employee(state.userId) ?? (db.me && db.me.id === state.userId ? db.me : undefined) ?? db.employees[0];
+  return e ?? { id: state.userId, fullName: state.userId, role: "OWNER", phone: "", email: "", hourlyRate: 0, branchId: state.branch,
+                status: "ACTIVE", hireDate: "", payType: "MONTHLY" } as EmployeeProfile;
+};
 
 /* ---------- live mode (backend) ----------
    The screen updates at once; the change is then sent. If the backend
@@ -165,6 +171,7 @@ export async function loadFromBackend(): Promise<void> {
   db.logs = b.logs.sort((x, y) => (x.timestamp < y.timestamp ? 1 : -1));
   db.payroll = b.payroll;
   db.leaves = b.leaves || [];
+  db.me = b.me ?? null;
   if (b.availableMonths && b.availableMonths.length) db.availableMonths = b.availableMonths;
   if (b.shiftTemplates) {
     for (const st of b.shiftTemplates) {
@@ -188,7 +195,7 @@ export function signOut(): void {
   void apiSignOut();
   signedInLive = false;
 }
-export const nameOf = (id: string): string => employee(id)?.fullName ?? id;
+export const nameOf = (id: string): string => employee(id)?.fullName ?? (db.me?.id === id ? db.me.fullName : undefined) ?? id;
 export const initials = (name: string): string => name.split(/\s+/).map((p) => p[0] ?? "").slice(0, 2).join("").toUpperCase();
 export const branchStaff = (includeInactive = false): EmployeeProfile[] =>
   db.employees.filter((e) => e.branchId === state.branch && (includeInactive || e.status === "ACTIVE"));

@@ -253,16 +253,14 @@ def _ensure_employee(db: Db, user_id: str, org_id: str) -> None:
         u = db.one("SELECT * FROM app_user WHERE id = ? AND org_id = ?", (user_id, org_id))
         if not u:
             return
-        code = u.get("staff_code") or f"EMP-{user_id}"
-        role = u.get("role_code") or ""
-        hourly = role in ("SALES_STAFF", "KITCHEN_STAFF", "WAITER")
-        db.insert("employee", {
-            "user_id": user_id, "org_id": org_id, "employee_no": code,
+        if u["role_code"] == "OWNER":
+            raise s.Invalid("the Owner is not on the staff schedule or payroll")
+        hourly = (u.get("role_code") or "") in ("SALES_STAFF", "KITCHEN_STAFF", "WAITER")
+        db.insert("employee", {                         # pay starts at 0: HR sets the real pay in the Staff directory
+            "user_id": user_id, "org_id": org_id, "employee_no": u.get("staff_code") or f"EMP-{user_id}",
             "hire_date": str(u.get("created_at") or s.business_date())[:10],
-            "pay_type": "HOURLY" if hourly else "MONTHLY",
-            "hourly_rate": Decimal("40.0") if hourly else Decimal("96.15"),
-            "monthly_salary": None if hourly else Decimal("20000.0"),
-            "status": "ACTIVE" if u.get("is_active") else "INACTIVE",
+            "pay_type": "HOURLY" if hourly else "MONTHLY", "hourly_rate": Decimal(0),
+            "monthly_salary": None if hourly else Decimal(0), "status": "ACTIVE" if u.get("is_active") else "INACTIVE",
         })
 
 
@@ -790,7 +788,8 @@ def hr_bootstrap(p: Principal = Depends(require("hr.view")), db: Db = Depends(ge
     branches = [{"id": b["id"], "name": b["name"]} for b in db.all("SELECT id, name FROM branch WHERE org_id = ? AND deleted_at IS NULL ORDER BY name", (org,))]
     employees = []
     for u in db.all("""SELECT u.*, e.hire_date, e.pay_type, e.hourly_rate, e.monthly_salary, e.status AS emp_status, e.employee_no
-                       FROM app_user u LEFT JOIN employee e ON e.user_id = u.id WHERE u.org_id = ? AND u.deleted_at IS NULL""", (org,)):
+                       FROM app_user u LEFT JOIN employee e ON e.user_id = u.id
+                       WHERE u.org_id = ? AND u.deleted_at IS NULL AND u.role_code <> 'OWNER'""", (org,)):
         active = bool(u["is_active"]) and (u["emp_status"] in (None, "ACTIVE"))
         employees.append({"id": u["id"], "fullName": u["full_name"], "role": u["role_code"], "phone": u["phone"] or "", "email": u["email"] or "",
                           "hourlyRate": float(u["hourly_rate"] or 0), **({"monthlySalary": float(u["monthly_salary"])} if u["monthly_salary"] is not None else {}),
@@ -883,7 +882,12 @@ def hr_bootstrap(p: Principal = Depends(require("hr.view")), db: Db = Depends(ge
         "createdAt": iso(lv["created_at"])
     } for lv in db.all("SELECT * FROM leave_request WHERE org_id = ? ORDER BY start_date DESC", (org,))]
 
-    return {"role": p.actor.role if p.actor.role in HR_ROLE_OK else None, "isOwner": p.actor.role == "OWNER",
+    # the signed-in person, even when not on the staff list (the Owner): shown as "signed in as"
+    mu = db.one("SELECT id, full_name, role_code, phone, email, home_branch_id, created_at FROM app_user WHERE id = ?", (p.actor.user_id,))
+    me = {"id": mu["id"], "fullName": mu["full_name"], "role": mu["role_code"], "phone": mu["phone"] or "", "email": mu["email"] or "",
+          "hourlyRate": 0, "branchId": mu["home_branch_id"] or (branches[0]["id"] if branches else ""), "status": "ACTIVE",
+          "hireDate": str(mu["created_at"])[:10], "payType": "MONTHLY", "staffNo": ""} if mu else None
+    return {"role": p.actor.role if p.actor.role in HR_ROLE_OK else None, "isOwner": p.actor.role == "OWNER", "me": me,
             "branch": my_branch, "branches": branches, "employees": employees,
             "schedule": schedule, "attendance": attendance, "logs": logs, "payroll": payroll,
             "availableMonths": available_months, "shiftTemplates": shift_templates, "leaves": leaves}

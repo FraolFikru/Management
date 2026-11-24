@@ -1675,7 +1675,8 @@ def calculate_payroll(db: Db, actor: Actor, month: str, branch_id: str | None = 
         db.insert("payroll_run", {"id": run["id"], "org_id": actor.org_id, "branch_id": branch_id, "period_month": period})
     db.execute("DELETE FROM payslip WHERE payroll_run_id = ?", (run["id"],))
     emps = db.all("""SELECT e.*, u.home_branch_id FROM employee e JOIN app_user u ON u.id = e.user_id
-                     WHERE e.org_id = ? AND e.status = 'ACTIVE' AND (CAST(? AS text) IS NULL OR u.home_branch_id = ?)""", (actor.org_id, branch_id, branch_id))
+                     WHERE e.org_id = ? AND e.status = 'ACTIVE' AND u.role_code <> 'OWNER'
+                     AND (CAST(? AS text) IS NULL OR u.home_branch_id = ?)""", (actor.org_id, branch_id, branch_id))
     tot = {k: Decimal(0) for k in ("gross_taxable", "income_tax", "pension_employee", "pension_employer", "net_pay")}
     for e in emps:
         ps = payslip(db, e, month, today)

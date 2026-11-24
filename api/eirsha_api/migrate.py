@@ -29,6 +29,9 @@ database (db_init) and a live one end up identical.
   M11 New stock item list for the Purchases team (catalogue.py)
   M12 Starter recipes for the demo menu (dishes with no recipe yet)
   M13 Stock each branch uses (branch_stock.is_tracked): only those items get low-stock alerts
+  M14 Leave & time off (leave_request)
+  M15 Every staff account has an employee record (the Owner is not staff; pay starts at 0)
+  M16 Undo the 24 Nov demo shortcuts: the U-DEMO Owner account and invented salaries
 """
 from __future__ import annotations
 
@@ -401,27 +404,41 @@ def starter_recipes(db: Db) -> None:
 
 
 def ensure_all_employees(db: Db) -> None:
-    """M13 Ensure all active app_user accounts have employee records so foreign keys in schedule and attendance hold."""
-    users = db.all("""SELECT u.id, u.org_id, u.staff_code, u.full_name, u.role_code, u.created_at, u.is_active
-                      FROM app_user u LEFT JOIN employee e ON e.user_id = u.id WHERE e.user_id IS NULL""")
+    """M15 Every staff account has an employee record (schedule and attendance need one). The Owner is not staff.
+    Pay is left at 0: HR sets each person's real pay (it used to invent 20,000 ETB / 40 ETB an hour)."""
+    users = db.all("""SELECT u.id, u.org_id, u.staff_code, u.role_code, u.created_at, u.is_active
+                      FROM app_user u LEFT JOIN employee e ON e.user_id = u.id
+                      WHERE e.user_id IS NULL AND u.role_code <> 'OWNER' AND u.deleted_at IS NULL""")
     for u in users:
-        code = u.get("staff_code") or f"EMP-{u['id']}"
-        role = u.get("role_code") or ""
-        hourly = role in ("SALES_STAFF", "KITCHEN_STAFF", "WAITER")
+        hourly = (u.get("role_code") or "") in ("SALES_STAFF", "KITCHEN_STAFF", "WAITER")
         db.insert("employee", {
-            "user_id": u["id"],
-            "org_id": u["org_id"],
-            "employee_no": code,
-            "hire_date": str(u.get("created_at") or "2024-01-01")[:10],
-            "pay_type": "HOURLY" if hourly else "MONTHLY",
-            "hourly_rate": 40.0 if hourly else 96.15,
-            "monthly_salary": None if hourly else 20000.0,
-            "status": "ACTIVE" if u.get("is_active") else "INACTIVE",
+            "user_id": u["id"], "org_id": u["org_id"], "employee_no": u.get("staff_code") or f"EMP-{u['id']}",
+            "hire_date": str(u.get("created_at") or "2024-01-01")[:10], "pay_type": "HOURLY" if hourly else "MONTHLY",
+            "hourly_rate": 0, "monthly_salary": None if hourly else 0, "status": "ACTIVE" if u.get("is_active") else "INACTIVE",
         })
 
 
+def undo_demo_shortcuts(db: Db) -> None:
+    """M16 Undo two things a 24 Nov change left on live servers:
+    - a "Demo User" Owner account (U-DEMO, password 12345678) created at every start: removed, its sessions ended;
+    - employee records invented for every account with a made-up salary (20,000 ETB, 96.15 ETB/h overtime base):
+      the Owner's is removed (the Owner is not on the payroll), the others' made-up pay goes back to 0 for HR to set."""
+    if db.scalar("SELECT 1 FROM app_user WHERE id = 'U-DEMO' AND lower(username) = 'demo' AND deleted_at IS NULL"):
+        db.execute("UPDATE auth_session SET revoked_at = ? WHERE user_id = 'U-DEMO' AND revoked_at IS NULL", (now_iso(),))
+        db.execute("UPDATE app_user SET is_active = ?, deleted_at = ?, username = 'demo-removed' WHERE id = 'U-DEMO'", (False, now_iso()))
+        log.warning("seer: removed the demo Owner account U-DEMO")
+    made_up = "e.pay_type = 'MONTHLY' AND e.monthly_salary = 20000 AND e.hourly_rate = 96.15"
+    for r in db.all(f"""SELECT e.user_id, u.role_code FROM employee e JOIN app_user u ON u.id = e.user_id WHERE {made_up}"""):
+        used = any(db.scalar(f"SELECT 1 FROM {t} WHERE employee_id = ? LIMIT 1", (r["user_id"],))
+                   for t in ("payslip", "attendance_record", "schedule_entry", "leave_request", "performance_log"))
+        if r["role_code"] == "OWNER" and not used:
+            db.execute("DELETE FROM employee WHERE user_id = ?", (r["user_id"],))
+        else:
+            db.execute("UPDATE employee SET monthly_salary = 0, hourly_rate = 0 WHERE user_id = ?", (r["user_id"],))
+
+
 def leave_management(db: Db) -> None:
-    """M14 Leave & Time-Off Management table for statutory and unpaid leaves."""
+    """M14 Leave & time off (annual, sick, maternity/paternity, bereavement, unpaid): leave_request."""
     pg = db.dialect == "postgres"
     ts = "timestamptz NOT NULL DEFAULT now()" if pg else "TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))"
     db.execute(f"""CREATE TABLE IF NOT EXISTS leave_request (
@@ -464,6 +481,7 @@ def migrate() -> None:
             stock_tracking(db)
             ensure_all_employees(db)
             leave_management(db)
+            undo_demo_shortcuts(db)
     except Exception:
         log.exception("seer: migration failed")
         raise

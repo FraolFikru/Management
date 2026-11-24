@@ -60,6 +60,7 @@ def migrated(db: Db) -> Db:
         m.stock_tracking(db)
         m.ensure_all_employees(db)
         m.leave_management(db)
+        m.undo_demo_shortcuts(db)
     return db
 
 
@@ -643,6 +644,34 @@ def test_branch_chooses_its_stock(db: Db) -> None:
     fails(lambda: s.set_tracked(db, hanna, BOLE, ["no-such-item"]), s.NotFound)
 
 
+def test_no_master_password_and_owner_not_on_payroll(db: Db) -> None:
+    """24 Nov regressions: a master password / demo login, and the Owner on the payroll with an invented salary."""
+    owner = db.one("SELECT * FROM app_user WHERE role_code = 'OWNER' LIMIT 1")
+    try:
+        from eirsha_api import auth
+    except ModuleNotFoundError:          # fastapi isn't installed here: the password check is tested where it is
+        auth = None
+    if auth:
+        for pw in ("12345678", "eirsha-demo-not-this", ""):
+            assert not auth.verify_secret(pw, owner["password_hash"]), pw
+        assert not auth.verify_secret("12345678", None)
+    # the made-up records that change left behind are undone
+    db.execute("DELETE FROM employee WHERE user_id = ?", (owner["id"],))
+    db.insert("employee", {"user_id": owner["id"], "org_id": owner["org_id"], "employee_no": "EMP-OWN", "hire_date": "2024-01-01",
+                           "pay_type": "MONTHLY", "hourly_rate": 96.15, "monthly_salary": 20000, "status": "ACTIVE"})
+    db.insert("app_user", {"id": "U-DEMO", "org_id": owner["org_id"], "full_name": "Demo User", "username": "demo", "role_code": "OWNER",
+                           "is_active": True, "failed_logins": 0})
+    m.undo_demo_shortcuts(db)
+    assert not db.scalar("SELECT 1 FROM employee WHERE user_id = ?", (owner["id"],))
+    assert db.scalar("SELECT deleted_at FROM app_user WHERE id = 'U-DEMO'")
+    m.ensure_all_employees(db)
+    assert not db.scalar("SELECT 1 FROM employee WHERE user_id = ?", (owner["id"],))       # the Owner isn't staff
+    month = s.business_date()[:7]
+    hanna = who(db, "Hanna Tesfaye")
+    s.calculate_payroll(db, hanna, month)
+    assert not db.scalar("SELECT 1 FROM payslip WHERE employee_id = ?", (owner["id"],))
+
+
 def fails(f, exc) -> None:
     """f must be refused with exc."""
     try:
@@ -656,7 +685,8 @@ TESTS = [test_pos_to_kds_to_zreport, test_purchase_review_bill_withholding, test
          test_hr_attendance_payroll_finance, test_permissions_and_identity, test_restock_manager_to_purchases,
          test_dispatch_from_purchases, test_restock_minimums, test_owners_need_a_second_owner,
          test_ingredients_used_flow, test_new_ingredient_list, test_dispatch_settles_purchases,
-         test_reset_keeps_setup_and_one_login, test_branch_chooses_its_stock]
+         test_reset_keeps_setup_and_one_login, test_branch_chooses_its_stock,
+         test_no_master_password_and_owner_not_on_payroll]
 
 if __name__ == "__main__":
     failed = 0

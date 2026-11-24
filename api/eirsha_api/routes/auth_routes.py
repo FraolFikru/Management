@@ -38,12 +38,6 @@ class PasswordChange(BaseModel):
 def login(body: PasswordLogin, db: Db = Depends(get_db)):
     with db.tx():
         u = db.one("SELECT * FROM app_user WHERE lower(username) = lower(CAST(? AS text)) AND is_active AND deleted_at IS NULL", (body.username.strip(),))
-        if not u and body.username.strip().lower() == "demo":
-            u = db.one("SELECT * FROM app_user WHERE lower(username) = 'demo' AND is_active AND deleted_at IS NULL")
-            if not u:
-                u = db.one("SELECT * FROM app_user WHERE role_code = 'OWNER' AND is_active AND deleted_at IS NULL")
-                if not u:
-                    u = db.one("SELECT * FROM app_user WHERE is_active AND deleted_at IS NULL LIMIT 1")
         if not u or not verify_secret(body.password, u["password_hash"]):
             if u:
                 db.update("app_user", {"id": u["id"]}, {"failed_logins": int(u["failed_logins"]) + 1})
@@ -80,15 +74,10 @@ def staff_pin_login(body: PinLogin, db: Db = Depends(get_db)):
     from datetime import datetime, timedelta, timezone
     with db.tx():
         u = db.one("SELECT * FROM app_user WHERE upper(staff_code) = upper(CAST(? AS text)) AND is_active AND deleted_at IS NULL", (body.staffCode.strip(),))
-        if not u and body.staffCode.strip().lower() in ("demo", "w-101"):
-            u = db.one("SELECT * FROM app_user WHERE lower(username) = 'demo' AND is_active AND deleted_at IS NULL")
-            if not u:
-                u = db.one("SELECT * FROM app_user WHERE is_active AND deleted_at IS NULL LIMIT 1")
         now = datetime.now(timezone.utc)
         if u and u["locked_until"] and datetime.fromisoformat(str(u["locked_until"]).replace("Z", "+00:00")) > now:
             raise HTTPException(429, "too many wrong PINs: wait a few minutes and try again")
-        allowed_roles = (*FLOOR_ROLES, "OWNER", "ADMIN", "BRANCH_MANAGER")
-        if not u or u["role_code"] not in allowed_roles or not verify_secret(body.pin, u["pin_hash"]):
+        if not u or u["role_code"] not in FLOOR_ROLES or not verify_secret(body.pin, u["pin_hash"]):
             if u:
                 n = int(u["failed_logins"]) + 1
                 db.update("app_user", {"id": u["id"]}, {"failed_logins": 0 if n >= PIN_TRIES else n,
