@@ -1,14 +1,14 @@
 /* Dialogs: add / edit employee, employee profile, new performance entry,
-   mark absent. One open at a time; focus is trapped inside and returned
+   mark absent, leave request. One open at a time; focus is trapped inside and returned
    to the opener; Escape closes. */
 
-import type { EmployeeProfile, FieldErrors, LogType, ShiftCode, UserRole } from "../types";
+import type { EmployeeProfile, FieldErrors, LeaveType, LogType, ShiftCode, UserRole } from "../types";
 import { t, tk, weekdayName } from "../i18n";
 import { addDays, fmtDay, fmtTime, money, parseAmount, parseDay, today } from "../format";
-import { BRANCHES, LOG_COLOR, LOG_IDS, MONTH_HOURS, ROLE_IDS, SHIFTS, SHIFT_COLOR, SHIFT_IDS, isLogType, isRole, isShift } from "../catalog";
+import { BRANCHES, LEAVE_TYPE_IDS, LOG_COLOR, LOG_IDS, MONTH_HOURS, ROLE_IDS, SHIFTS, SHIFT_COLOR, SHIFT_IDS, isLeaveType, isLogType, isRole, isShift } from "../catalog";
 import { at, workedHours } from "../seed";
 import {
-  addLog, breakMinutes, db, editAttendanceRecord, employee, entryFor, isOwner, latestRating, manualAttendanceRecord, markAbsent, payslip, punctuality, removeLog, restoreAttendance, saveEmployee, snapshot, state, undoHire, unscheduledAttendanceRecord, user, type Modal,
+  addLog, breakMinutes, db, editAttendanceRecord, employee, entryFor, isOwner, latestRating, manualAttendanceRecord, markAbsent, payslip, punctuality, removeLog, requestLeaveRecord, restoreAttendance, saveEmployee, snapshot, state, undoHire, unscheduledAttendanceRecord, user, type Modal,
 } from "../store";
 import { $, $$, esc, icon } from "../ui/dom";
 import { avatar, clearErrors, dot, errText, fmtH, invalid, pill, roleName, showErrors, stars } from "../ui/shared";
@@ -24,16 +24,31 @@ let opener: HTMLElement | null = null;
 
 interface EmpDraft {
   fullName: string; phone: string; email: string; role: UserRole; branchId: string; payType: "HOURLY" | "MONTHLY";
-  hourlyRate: string; monthlySalary: string; hireDate: string; status: "ACTIVE" | "INACTIVE";
+  hourlyRate: string; monthlySalary: string; hireDate: string; status: "ACTIVE" | "INACTIVE"; pin: string;
 }
 let ed: EmpDraft = blankEmp();
 function blankEmp(): EmpDraft {
-  return { fullName: "", phone: "", email: "", role: "SALES_STAFF", branchId: state.branch, payType: "HOURLY", hourlyRate: "", monthlySalary: "", hireDate: today(), status: "ACTIVE" };
+  return { fullName: "", phone: "", email: "", role: "SALES_STAFF", branchId: state.branch, payType: "HOURLY", hourlyRate: "", monthlySalary: "", hireDate: today(), status: "ACTIVE", pin: "" };
 }
 
 interface LogDraft { employeeId: string; type: LogType | ""; rating: number; severity: "LOW" | "MEDIUM" | "HIGH"; note: string; reference: string }
 let ld: LogDraft = { employeeId: "", type: "", rating: 0, severity: "LOW", note: "", reference: "" };
 let absentNote = "";
+
+interface LeaveDraft {
+  employeeId: string; leaveType: LeaveType; startDate: string; endDate: string; isPaid: boolean; reason: string;
+}
+let lvd: LeaveDraft = blankLeave();
+function blankLeave(empId: string | null = null): LeaveDraft {
+  return {
+    employeeId: empId ?? (db.employees.find((e) => e.branchId === state.branch && e.status === "ACTIVE")?.id ?? db.employees[0]?.id ?? ""),
+    leaveType: "ANNUAL",
+    startDate: today(),
+    endDate: today(),
+    isPaid: true,
+    reason: "",
+  };
+}
 
 interface EditAttDraft {
   id: string; status: "SCHEDULED" | "CLOCKED_IN" | "COMPLETED" | "ABSENT";
@@ -55,9 +70,10 @@ export function openModal(m: Exclude<Modal, null>, from: HTMLElement): void {
     const e = m.id ? employee(m.id) : undefined;
     ed = e ? {
       fullName: e.fullName, phone: e.phone, email: e.email, role: e.role, branchId: e.branchId, payType: e.payType,
-      hourlyRate: String(e.hourlyRate), monthlySalary: e.monthlySalary ? String(e.monthlySalary) : "", hireDate: e.hireDate, status: e.status,
+      hourlyRate: String(e.hourlyRate), monthlySalary: e.monthlySalary ? String(e.monthlySalary) : "", hireDate: e.hireDate, status: e.status, pin: e.pin ?? "",
     } : blankEmp();
   }
+  if (m.kind === "leave") lvd = blankLeave(m.employeeId);
   if (m.kind === "log") ld = { employeeId: m.employeeId ?? "", type: "", rating: 0, severity: "LOW", note: "", reference: "" };
   if (m.kind === "absent") absentNote = "";
   if (m.kind === "edit-attendance") {
@@ -132,6 +148,9 @@ function employeeForm(id: string | null): string {
           <button type="button" data-action="emp-status" data-value="ACTIVE" aria-pressed="${ed.status === "ACTIVE"}">${t("Active")}</button>
           <button type="button" data-action="emp-status" data-value="INACTIVE" aria-pressed="${ed.status === "INACTIVE"}">${t("Inactive")}</button></div></div>
     </div>
+    <div class="row">
+      <div class="field"><label for="ePin">${t("Terminal / Waiter PIN (4–6 digits)")} <span class="opt-label">${t("(optional)")}</span></label><input id="ePin" class="input mono" type="password" inputmode="numeric" maxlength="6" autocomplete="off" placeholder="••••" value="${esc(ed.pin)}" data-bind="emp.pin"></div>
+    </div>
     <div class="modal-foot">
       <small class="stamp">${icon("user")} ${t("Saved by {name} ({id})", { name: esc(user().fullName), id: esc(user().id) })}</small>
       <div class="form-actions"><button type="button" class="btn" data-action="modal-close">${t("Cancel")}</button>
@@ -157,6 +176,7 @@ export function submitEmployee(): void {
     fullName: ed.fullName.trim().replace(/\s+/g, " "), phone: ed.phone.trim(), email: ed.email.trim(), role: ed.role, branchId: ed.branchId,
     payType: ed.payType, hourlyRate: ed.payType === "MONTHLY" ? Math.round((salary / MONTH_HOURS) * 100) / 100 : rate,
     monthlySalary: ed.payType === "MONTHLY" ? salary : undefined, hireDate: ed.hireDate || today(), status: ed.status,
+    pin: ed.pin.trim() || undefined,
   };
   const before = m.id ? { ...(employee(m.id) as EmployeeProfile) } : null;
   const saved = saveEmployee(data, m.id);
@@ -204,6 +224,7 @@ function profile(id: string): string {
     <h4>${t("Recent log entries")}</h4>
     ${logs.length ? `<ul class="log-list compact">${logs.map((l) => logItem(l, false)).join("")}</ul>` : `<p class="meta">${t("No entries yet")}</p>`}
     <div class="modal-foot"><span></span><div class="form-actions">
+      <button type="button" class="btn" data-action="profile-leave" data-value="${e.id}">${icon("calendar")} ${t("Request leave")}</button>
       <button type="button" class="btn" data-action="profile-log" data-value="${e.id}">${icon("star")} ${t("New entry")}</button>
       <button type="button" class="btn primary" data-action="profile-edit" data-value="${e.id}">${icon("edit")} ${t("Edit")}</button></div></div>
   </div>`;
@@ -436,6 +457,79 @@ export function submitAddAttendance(): void {
   }
 }
 
+/* ---------- leave request form ---------- */
+
+function leaveForm(lockedEmpId: string | null): string {
+  const e: FieldErrors = state.errors;
+  const staff = db.employees.filter((x) => x.branchId === state.branch && x.status === "ACTIVE");
+  return `<form id="leaveForm" class="form" novalidate>
+    <div class="field"><label for="lvEmp">${t("Employee")}</label>
+      ${lockedEmpId
+        ? `<input class="input" type="text" readonly value="${esc(employee(lockedEmpId)?.fullName ?? lockedEmpId)}">`
+        : `<select id="lvEmp" class="input" data-bind="lv.employeeId" ${invalid(e, "employee")}>
+            <option value="">${t("Choose…")}</option>
+            ${staff.map((s) => `<option value="${s.id}" ${lvd.employeeId === s.id ? "selected" : ""}>${esc(s.fullName)} · ${esc(roleName(s.role))}</option>`).join("")}
+          </select>${errText(e, "employee")}`}
+    </div>
+    <div class="field"><label for="lvType">${t("Leave Type")}</label>
+      <select id="lvType" class="input" data-bind="lv.leaveType">
+        ${LEAVE_TYPE_IDS.map((lt) => `<option value="${lt}" ${lvd.leaveType === lt ? "selected" : ""}>${esc(tk(`leave.${lt}`))}</option>`).join("")}
+      </select>
+    </div>
+    <div class="row">
+      <div class="field"><label for="lvStart">${t("Start date")}</label>
+        <input id="lvStart" class="input" type="date" value="${esc(lvd.startDate)}" data-bind="lv.startDate" ${invalid(e, "startDate")}>
+        ${errText(e, "startDate")}
+      </div>
+      <div class="field"><label for="lvEnd">${t("End date")}</label>
+        <input id="lvEnd" class="input" type="date" value="${esc(lvd.endDate)}" data-bind="lv.endDate" ${invalid(e, "endDate")}>
+        ${errText(e, "endDate")}
+      </div>
+    </div>
+    <div class="field">
+      <label class="check-label" style="display:flex;align-items:center;gap:8px;cursor:pointer">
+        <input type="checkbox" id="lvPaid" ${lvd.isPaid ? "checked" : ""} data-action="lv-paid">
+        <span>${t("Paid leave")}</span>
+      </label>
+    </div>
+    <div class="field"><label for="lvReason">${t("Reason / Notes")}</label>
+      <textarea id="lvReason" class="input" rows="3" placeholder="${t("Reason for leave request")}" data-bind="lv.reason">${esc(lvd.reason)}</textarea>
+    </div>
+    <div class="modal-foot">
+      <small class="stamp">${icon("user")} ${t("Requested by {name} ({id})", { name: esc(user().fullName), id: esc(user().id) })}</small>
+      <div class="form-actions">
+        <button type="button" class="btn" data-action="modal-close">${t("Cancel")}</button>
+        <button type="submit" class="btn primary">${icon("check")} ${t("Submit request")}</button>
+      </div>
+    </div>
+  </form>`;
+}
+
+export function submitLeave(): void {
+  const errors: FieldErrors = {};
+  if (!lvd.employeeId) errors.employee = t("Choose an employee.");
+  if (!lvd.startDate) errors.startDate = t("Enter a start date.");
+  if (!lvd.endDate) errors.endDate = t("Enter an end date.");
+  if (lvd.startDate && lvd.endDate && lvd.endDate < lvd.startDate) {
+    errors.endDate = t("End date cannot be before start date.");
+  }
+  if (showErrors(errors, ["employee", "startDate", "endDate"])) return;
+
+  const emp = employee(lvd.employeeId);
+  const empName = emp?.fullName ?? lvd.employeeId;
+  requestLeaveRecord({
+    employeeId: lvd.employeeId,
+    leaveType: lvd.leaveType,
+    startDate: lvd.startDate,
+    endDate: lvd.endDate,
+    isPaid: lvd.isPaid,
+    reason: lvd.reason.trim(),
+  });
+  closeModal();
+  rerender();
+  toast(t("Leave requested for {name}", { name: empName }));
+}
+
 /* ---------- frame ---------- */
 
 export function renderModal(): void {
@@ -447,12 +541,14 @@ export function renderModal(): void {
     : m.kind === "profile" ? t("Employee profile") : m.kind === "log" ? t("New performance entry")
     : m.kind === "edit-attendance" ? t("Edit attendance")
     : m.kind === "add-attendance" ? t("Add / Clock in staff")
+    : m.kind === "leave" ? t("Request leave")
     : t("Mark absent");
   const body = m.kind === "employee" ? employeeForm(m.id)
     : m.kind === "profile" ? profile(m.id)
     : m.kind === "log" ? logForm()
     : m.kind === "edit-attendance" ? editAttendanceForm(m.id)
     : m.kind === "add-attendance" ? addAttendanceForm()
+    : m.kind === "leave" ? leaveForm(m.employeeId)
     : absentForm(m.id);
   root.innerHTML = `<div class="modal-backdrop" data-action="modal-close"></div>
     <div class="modal ${m.kind === "profile" ? "wide" : ""}" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
@@ -466,6 +562,7 @@ export function renderModal(): void {
     : m.kind === "absent" ? "#abNote"
     : m.kind === "edit-attendance" ? '[data-action="ea-status"]'
     : m.kind === "add-attendance" ? "#aaEmp"
+    : m.kind === "leave" ? (m.employeeId ? "#lvType" : "#lvEmp")
     : '[data-action="profile-edit"]';
   $<HTMLElement>(first)?.focus();
 }
@@ -503,11 +600,23 @@ export function onModalInput(scope: string, key: string, value: string): void {
       if (key in aad) (aad as unknown as Record<string, string>)[key] = value;
       clearErrors([key]);
     }
+  } else if (scope === "lv") {
+    if (key === "employeeId") { lvd.employeeId = value; clearErrors(["employee"]); }
+    else if (key === "leaveType" && isLeaveType(value)) {
+      lvd.leaveType = value;
+      lvd.isPaid = value !== "UNPAID";
+      renderModal();
+    }
+    else if (key === "startDate") { lvd.startDate = value; clearErrors(["startDate"]); }
+    else if (key === "endDate") { lvd.endDate = value; clearErrors(["endDate"]); }
+    else if (key === "reason") lvd.reason = value;
   }
 }
 
 export const modalActions: ActionMap = {
   "modal-close": () => closeModal(),
+  "profile-leave": (el) => { const keep = opener; openModal({ kind: "leave", employeeId: el.dataset.value ?? null }, keep ?? el); },
+  "lv-paid": (el) => { lvd.isPaid = (el as HTMLInputElement).checked; },
   "ea-status": (el) => {
     const v = el.dataset.value as EditAttDraft["status"];
     if (v) { ead.status = v; renderModal(); }

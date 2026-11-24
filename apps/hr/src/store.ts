@@ -594,6 +594,75 @@ function resetObj<T extends object>(obj: T, before: T): void {
   Object.assign(obj, before);
 }
 
+/* ---------- leave management ---------- */
+
+export function requestLeaveRecord(data: {
+  employeeId: string;
+  leaveType: LeaveType;
+  startDate: string;
+  endDate: string;
+  isPaid?: boolean;
+  reason?: string;
+}): LeaveRequest {
+  const emp = employee(data.employeeId);
+  const branchId = emp?.branchId ?? state.branch;
+  const isPaid = data.isPaid ?? (data.leaveType !== "UNPAID");
+  const s = parseDay(data.startDate);
+  const e = parseDay(data.endDate);
+  const days = Math.max(1, Math.round((e.getTime() - s.getTime()) / 86400000) + 1);
+  const rec: LeaveRequest = {
+    id: newId("LV"),
+    employeeId: data.employeeId,
+    employeeName: emp?.fullName ?? data.employeeId,
+    branchId,
+    leaveType: data.leaveType,
+    startDate: data.startDate,
+    endDate: data.endDate,
+    days,
+    isPaid,
+    note: data.reason ?? "",
+    status: "PENDING",
+    requestedBy: state.userId,
+    createdAt: new Date().toISOString(),
+  };
+  db.leaves.unshift(rec);
+  push(
+    () => remote.requestLeave({ employeeId: data.employeeId, leaveType: data.leaveType, startDate: data.startDate, endDate: data.endDate, days, note: data.reason, branchId }),
+    () => { db.leaves = db.leaves.filter((l) => l !== rec); },
+    (r) => { if (r?.id) rec.id = r.id; }
+  );
+  return rec;
+}
+
+export function decideLeaveRecord(leaveId: string, approve: boolean, reviewNotes?: string): void {
+  const lv = db.leaves.find((l) => l.id === leaveId);
+  if (!lv) return;
+  const was = { ...lv };
+  lv.status = approve ? "APPROVED" : "REJECTED";
+  lv.decidedBy = state.userId;
+  lv.decidedAt = new Date().toISOString();
+  if (reviewNotes !== undefined) lv.note = reviewNotes;
+
+  const removedEntries: ScheduleEntry[] = [];
+  if (approve) {
+    db.schedule = db.schedule.filter((s) => {
+      if (s.employeeId === lv.employeeId && s.date >= lv.startDate && s.date <= lv.endDate) {
+        removedEntries.push(s);
+        return false;
+      }
+      return true;
+    });
+  }
+
+  push(
+    () => remote.decideLeave(leaveId, approve, reviewNotes),
+    () => {
+      Object.assign(lv, was);
+      if (removedEntries.length) db.schedule.push(...removedEntries);
+    }
+  );
+}
+
 /* ---------- performance logs ---------- */
 
 export function addLog(l: Omit<PerformanceLog, "id" | "loggedBy" | "timestamp">): PerformanceLog {

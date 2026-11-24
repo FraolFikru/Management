@@ -30,7 +30,8 @@ export const avatar = (employeeId: string, size = ""): string => {
 /** Name + role + ID, for table cells. */
 export function staffCell(employeeId: string, showRole = true): string {
   const e = employee(employeeId);
-  return `<span class="staff-cell">${avatar(employeeId, "sm")}<span><strong>${esc(e?.fullName ?? employeeId)}</strong>${
+  const badge = e?.staffNo ? ` <span class="badge" style="font-size:11px;padding:1px 5px;border-radius:4px;background:rgba(255,255,255,.08);margin-left:4px">${esc(e.staffNo)}</span>` : "";
+  return `<span class="staff-cell">${avatar(employeeId, "sm")}<span><strong>${esc(e?.fullName ?? employeeId)}</strong>${badge}${
     showRole && e ? `<small>${esc(roleName(e.role))} · <span class="staff-id">${esc(e.id)}</span></small>` : `<small class="staff-id">${esc(employeeId)}</small>`}</span></span>`;
 }
 

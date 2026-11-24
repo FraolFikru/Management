@@ -1634,16 +1634,19 @@ def payslip(db: Db, emp: dict, month: str, today: str | None = None) -> dict:
     # Approved leave integration
     paid_leave_days = Decimal(0)
     unpaid_leave_days = Decimal(0)
-    for lv in db.all("""SELECT * FROM leave_request WHERE employee_id = ? AND status = 'APPROVED'
-                        AND start_date <= ? AND end_date >= ?""", (emp["user_id"], to, first)):
-        st_day = max(date.fromisoformat(first), date.fromisoformat(str(lv["start_date"])[:10]))
-        en_day = min(date.fromisoformat(to), date.fromisoformat(str(lv["end_date"])[:10]))
-        if en_day >= st_day:
-            cnt = (en_day - st_day).days + 1
-            if lv["is_paid"]:
-                paid_leave_days += Decimal(cnt)
-            else:
-                unpaid_leave_days += Decimal(cnt)
+    has_leave_table = bool(db.scalar("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'leave_request'" if db.dialect == "sqlite" else
+                                     "SELECT 1 FROM information_schema.tables WHERE table_name = 'leave_request'"))
+    if has_leave_table:
+        for lv in db.all("""SELECT * FROM leave_request WHERE employee_id = ? AND status = 'APPROVED'
+                            AND start_date <= ? AND end_date >= ?""", (emp["user_id"], to, first)):
+            st_day = max(date.fromisoformat(first), date.fromisoformat(str(lv["start_date"])[:10]))
+            en_day = min(date.fromisoformat(to), date.fromisoformat(str(lv["end_date"])[:10]))
+            if en_day >= st_day:
+                cnt = (en_day - st_day).days + 1
+                if lv["is_paid"]:
+                    paid_leave_days += Decimal(cnt)
+                else:
+                    unpaid_leave_days += Decimal(cnt)
 
     if emp["pay_type"] == "MONTHLY":
         salary = D(emp["monthly_salary"]) if emp["monthly_salary"] is not None else rate * MONTH_HOURS

@@ -25,7 +25,7 @@ import { closeCellMenu, isMenuOpen, onDragEnd, onDragOver, onDragStart, onDrop, 
 import { attendanceActions, refreshLive, renderAttendance } from "./views/attendance";
 import { payrollActions, renderPayroll } from "./views/payroll";
 import { performanceActions, renderPerformance } from "./views/performance";
-import { closeModal, modalActions, modalKeydown, onModalInput, renderModal, submitAbsent, submitAddAttendance, submitEditAttendance, submitEmployee, submitLog } from "./views/modals";
+import { closeModal, modalActions, modalKeydown, onModalInput, renderModal, submitAbsent, submitAddAttendance, submitEditAttendance, submitEmployee, submitLeave, submitLog } from "./views/modals";
 
 const VIEWS: Record<ViewId, { title: string; render: () => string }> = {
   help: { title: "Help & support", render: renderHelp },
@@ -196,6 +196,7 @@ document.addEventListener("submit", (e) => {
   else if (id === "absentForm") submitAbsent();
   else if (id === "editAttendanceForm") submitEditAttendance();
   else if (id === "addAttendanceForm") submitAddAttendance();
+  else if (id === "leaveForm") submitLeave();
 });
 
 function routeInput(el: HTMLInputElement): void {
@@ -218,7 +219,7 @@ function routeInput(el: HTMLInputElement): void {
       state.payOpen = null;
       render("#payMonthSelect");
     }
-  } else if (scope === "emp" || scope === "log" || scope === "absent") onModalInput(scope, key, el.value);
+  } else if (scope === "emp" || scope === "log" || scope === "absent" || scope === "ea" || scope === "aa" || scope === "lv") onModalInput(scope, key, el.value);
 }
 
 document.addEventListener("input", (e) => {

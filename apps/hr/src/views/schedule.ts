@@ -8,7 +8,7 @@
 import type { ShiftCode } from "../types";
 import { t, tk, weekdayName } from "../i18n";
 import { addDays, fmtDay, parseDay, today } from "../format";
-import { COVERAGE_TARGET, NORMAL_WEEK_HOURS, SHIFTS, SHIFT_COLOR, SHIFT_IDS, isShift } from "../catalog";
+import { COVERAGE_TARGET, LEAVE_COLOR, NORMAL_WEEK_HOURS, SHIFTS, SHIFT_COLOR, SHIFT_IDS, isShift } from "../catalog";
 import { weekStart } from "../seed";
 import { branchStaff, copyPreviousWeek, db, entryFor, moveShift, setShift, state, weekDays, weekHours } from "../store";
 import { $, esc, icon } from "../ui/dom";
@@ -31,6 +31,17 @@ function staffList() {
 }
 
 function cell(empId: string, day: string): string {
+  const lv = db.leaves.find((l) => l.employeeId === empId && l.status === "APPROVED" && l.startDate <= day && l.endDate >= day);
+  if (lv) {
+    const key = `${empId}|${day}`;
+    const name = db.employees.find((x) => x.id === empId)?.fullName ?? empId;
+    const label = `${name}, ${weekdayName(parseDay(day).getDay())} ${fmtDay(day)}: ${tk(`leave.${lv.leaveType}`)}`;
+    return `<td class="plan-cell locked on-leave ${day === today() ? "is-today" : ""}" data-cell="${key}" data-locked="1" aria-label="${esc(label)}">
+      <span class="shift-chip big" style="--shift:${LEAVE_COLOR[lv.leaveType]};opacity:0.9" title="${esc(lv.note || tk(`leave.${lv.leaveType}`))}">
+        <strong>${esc(tk(`leave.${lv.leaveType}`))}</strong><small>${t("On leave")}</small>
+      </span>
+    </td>`;
+  }
   const e = entryFor(empId, day);
   const locked = day < today();
   const key = `${empId}|${day}`;

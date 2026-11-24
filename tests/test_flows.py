@@ -58,6 +58,8 @@ def migrated(db: Db) -> Db:
         m.ingredient_catalogue(db)
         m.starter_recipes(db)
         m.stock_tracking(db)
+        m.ensure_all_employees(db)
+        m.leave_management(db)
     return db
 
 
