@@ -14,7 +14,7 @@ import { BRANCHES } from "./catalog";
 import { today } from "./format";
 import { HR_USERS, loadFromBackend, onSyncError, savePrefs, signOut, signedIn, state, syncing, user } from "./store";
 import { startAutoRefresh } from "./refresh";
-import { isLive, sessionUser, signIn as apiSignIn, signOut as apiSignOut } from "./api";
+import { isLive, sessionUser, setActiveBranch, signIn as apiSignIn, signOut as apiSignOut } from "./api";
 import { $ } from "./ui/dom";
 import { wireApp, type ActionMap } from "./ui/app";
 import { VIEW_IDS, renderNav, renderShell, renderSignIn, renderTopbar } from "./ui/shell";
@@ -25,7 +25,7 @@ import { closeCellMenu, isMenuOpen, onDragEnd, onDragOver, onDragStart, onDrop, 
 import { attendanceActions, refreshLive, renderAttendance } from "./views/attendance";
 import { payrollActions, renderPayroll } from "./views/payroll";
 import { performanceActions, renderPerformance } from "./views/performance";
-import { closeModal, modalActions, modalKeydown, onModalInput, renderModal, submitAbsent, submitEmployee, submitLog } from "./views/modals";
+import { closeModal, modalActions, modalKeydown, onModalInput, renderModal, submitAbsent, submitAddAttendance, submitEditAttendance, submitEmployee, submitLog } from "./views/modals";
 
 const VIEWS: Record<ViewId, { title: string; render: () => string }> = {
   help: { title: "Help & support", render: renderHelp },
@@ -194,6 +194,8 @@ document.addEventListener("submit", (e) => {
   else if (id === "employeeForm") submitEmployee();
   else if (id === "logForm") submitLog();
   else if (id === "absentForm") submitAbsent();
+  else if (id === "editAttendanceForm") submitEditAttendance();
+  else if (id === "addAttendanceForm") submitAddAttendance();
 });
 
 function routeInput(el: HTMLInputElement): void {
@@ -204,11 +206,18 @@ function routeInput(el: HTMLInputElement): void {
   if (scope === "shell" && key === "branch") {
     if (!BRANCHES.some((b) => b.id === el.value)) return;
     state.branch = el.value;
+    setActiveBranch(el.value);
     state.logEmployee = "ALL";
     rebuild("#branchSel");
   } else if (scope === "staff") onStaffInput(key, el.value);
   else if (scope === "att" && key === "day") {
     if (el.value && el.value <= today()) { state.attDay = el.value; render("[data-bind='att.day']"); }
+  } else if (scope === "pay" && key === "month") {
+    if (/^\d{4}-\d{2}$/.test(el.value)) {
+      state.payMonth = el.value;
+      state.payOpen = null;
+      render("#payMonthSelect");
+    }
   } else if (scope === "emp" || scope === "log" || scope === "absent") onModalInput(scope, key, el.value);
 }
 

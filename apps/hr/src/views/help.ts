@@ -1,8 +1,9 @@
 /* Help & support for this app: what the role does, common problems, who to ask. */
 
 import { installSupport, supportHtml, type HelpContent, type Who } from "../support";
-import { t } from "../i18n";
+import { t, tk } from "../i18n";
 import { isLive, sessionUser } from "../api";
+import { state } from "../store";
 
 
 /** Role codes → the names people use. */
@@ -41,7 +42,8 @@ export const CONTENT: HelpContent = {
 
 const who = (): Who | null => {
   const u = isLive ? sessionUser() : null;
-  return u ? { name: u.name, role: t(ROLE_NAME[u.role] ?? u.role), branch: "" } : null;
+  const b = state.branch ? (tk(`branch.${state.branch}`) || state.branch) : "";
+  return u ? { name: u.name, role: t(ROLE_NAME[u.role] ?? u.role), branch: b } : null;
 };
 
 export function initHelp(): void {

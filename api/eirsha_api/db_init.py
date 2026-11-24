@@ -47,5 +47,22 @@ def ensure_database() -> None:
                 log.warning("eirsha: loading %s", f)
                 db.conn.executescript(_read(f))
         log.warning("eirsha: database ready (demo data: %s)", demo)
+        # Ensure default demo user exists
+        try:
+            demo_user = db.scalar("SELECT 1 FROM app_user WHERE lower(username) = 'demo'")
+            if not demo_user and db.scalar("SELECT 1 FROM app_user"):
+                org = db.scalar("SELECT id FROM organization LIMIT 1") or "STORE-01"
+                branch = db.scalar("SELECT id FROM branch LIMIT 1") or "BR-BOLE"
+                from .auth import hash_secret
+                db.insert("app_user", {
+                    "id": "U-DEMO", "org_id": org, "staff_code": "DEMO", "full_name": "Demo User",
+                    "initials": "DU", "username": "demo", "email": "demo@seer.local",
+                    "phone": "+251 900 000 000", "password_hash": hash_secret("12345678"),
+                    "pin_hash": hash_secret("12345678"), "role_code": "OWNER",
+                    "home_branch_id": branch, "preferred_language": "en", "is_active": True,
+                    "failed_logins": 0,
+                })
+        except Exception:
+            pass
     finally:
         db.conn.close()

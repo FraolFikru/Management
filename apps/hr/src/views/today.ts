@@ -39,6 +39,5 @@ export function renderToday(): string {
       ${list.length ? `<div class="table-wrap"><table class="data att-table">${boardHead(true)}<tbody>${attendanceRows(list, true)}</tbody></table></div>` : empty(t("Nobody scheduled today"))}
     </section>
           <section class="card"><div class="card-head"><div><h2>${t("Latest incidents & reviews")}</h2></div><a class="btn small" href="#performance">${t("All logs")} ${icon("arrow")}</a></div>
-        ${logs.length ? `<ul class="log-list compact">${logs.map((l) => logItem(l)).join("")}</ul>` : empty(t("No entries yet"))}</section>
-    </div>`;
+        ${logs.length ? `<ul class="log-list compact">${logs.map((l) => logItem(l)).join("")}</ul>` : empty(t("No entries yet"))}</section>`;
 }

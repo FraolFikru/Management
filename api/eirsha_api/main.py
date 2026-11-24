@@ -13,7 +13,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 
 from . import realtime
 from .db import Db
@@ -68,6 +68,12 @@ async def db_per_request(request: Request, call_next):
 @app.get("/health")
 def health():
     return {"ok": True}
+
+
+@app.get("/", include_in_schema=False)
+@app.get("/docs.", include_in_schema=False)
+def docs_redirect():
+    return RedirectResponse(url="/docs")
 
 
 @app.exception_handler(ServiceError)

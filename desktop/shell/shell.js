@@ -83,7 +83,7 @@
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   async function login(username, password, onWaiting) {
     const began = Date.now();
-    for (;;) {
+    for (; ;) {
       let res = null;
       try { res = await fetch(`${cfg.apiUrl}/auth/login`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ username, password }) }); } catch { /* asleep or offline */ }
       if (res && res.ok) return res.json();
@@ -108,8 +108,8 @@
         <div class="brand"><img class="logo-dark" src="./logo-dark.png" alt=""><img class="logo-light" src="./logo-light.png" alt=""><strong>SEER</strong></div>
         <h1>${esc(t("Sign in"))}</h1>
         <p>${esc(t("One sign-in for every part of SEER you are allowed to use."))}</p>
-        <label class="field"><span>${esc(t("Username"))}</span><input id="suUser" autocomplete="username" autocapitalize="none" spellcheck="false" value="${esc(typed)}"></label>
-        <label class="field"><span>${esc(t("Password"))}</span><input id="suPass" type="password" autocomplete="current-password"></label>
+        <label class="field"><span>${esc(t("Username"))}</span><input id="suUser" autocomplete="username" autocapitalize="none" spellcheck="false" value="${esc(typed || "demo")}"></label>
+        <label class="field"><span>${esc(t("Password"))}</span><input id="suPass" type="password" autocomplete="current-password" value="12345678"></label>
         <p class="err" role="alert">${esc(signMsg)}</p>
         <button class="btn primary" type="submit" ${busy ? "disabled" : ""}>${esc(busy ? t("Signing in…") : t("Sign in"))}</button>
         ${langSeg()}

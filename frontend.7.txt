@@ -1,0 +1,2188 @@
+================================================================
+Directory Structure
+================================================================
+waiter/
+  assets/
+    logo.png
+  src/
+    api.ts
+    help.ts
+    install.ts
+    main.ts
+    refresh.ts
+    store.ts
+    support.ts
+    types.ts
+    ui.ts
+    vite-env.d.ts
+    wake.ts
+  .env.example
+  capacitor.config.json
+  index.html
+  package.json
+  README.md
+  tsconfig.json
+
+================================================================
+Files
+================================================================
+
+================
+File: waiter/src/api.ts
+================
+/* =========================================================
+   Connection to the SEER backend.
+
+   Reads go straight to the server. Writes go through a small
+   queue kept on the phone: when the network drops on the floor
+   the action waits and is sent again (with the same Idempotency
+   key, so nothing is doubled) as soon as the server answers.
+   ========================================================= */
+
+import type { Floor, Menu, Order } from "./types";
+import { wakeFetch } from "./wake";
+
+const BASE = (import.meta.env.VITE_API_URL ?? "").trim().replace(/\/$/, "");
+export const isConfigured = BASE.length > 0;
+const WS_URL = (import.meta.env.VITE_WS_URL ?? "").trim() || `${BASE.replace(/^http/, "ws")}/ws`;
+
+export interface SessionUser { id: string; name: string; role: string; branchId: string | null; staffCode: string | null; initials: string | null }
+interface Session { accessToken: string; refreshToken: string; user: SessionUser }
+
+export class ApiError extends Error {
+  constructor(message: string, readonly status: number) { super(message); }
+}
+/** The request never reached the server (no signal, server asleep). */
+export class Offline extends Error {
+  constructor(message: string, readonly serverError = false) { super(message); }
+}
+
+const KEY = "seer.waiter.session";
+const read = <T>(k: string): T | null => { try { const v = localStorage.getItem(k); return v ? (JSON.parse(v) as T) : null; } catch { return null; } };
+const write = (k: string, v: unknown): void => { try { if (v == null) localStorage.removeItem(k); else localStorage.setItem(k, JSON.stringify(v)); } catch { /* private mode */ } };
+
+let session: Session | null = read<Session>(KEY);
+const saveSession = (s: Session | null): void => { session = s; write(KEY, s); };
+export const sessionUser = (): SessionUser | null => session?.user ?? null;
+export function setBranch(id: string): void { if (session) saveSession({ ...session, user: { ...session.user, branchId: id } }); }
+
+let onSignedOut: () => void = () => {};
+export function onSessionLost(fn: () => void): void { onSignedOut = fn; }
+
+async function raw(path: string, init: RequestInit = {}): Promise<Response> {
+  const headers = new Headers(init.headers);
+  headers.set("Content-Type", "application/json");
+  if (session) {
+    headers.set("Authorization", `Bearer ${session.accessToken}`);
+    if (session.user.branchId) headers.set("X-Branch-Id", session.user.branchId);
+  }
+  try {
+    return await fetch(`${BASE}${path}`, { ...init, headers });
+  } catch {
+    throw new Offline("offline");
+  }
+}
+
+let refreshing: Promise<boolean> | null = null;
+function refresh(): Promise<boolean> {
+  refreshing ??= (async () => {
+    if (!session) return false;
+    const res = await raw("/auth/refresh", { method: "POST", body: JSON.stringify({ refreshToken: session.refreshToken }) });
+    if (!res.ok) return false;
+    const s = (await res.json()) as Session;
+    saveSession({ accessToken: s.accessToken, refreshToken: s.refreshToken, user: { ...s.user, branchId: s.user.branchId ?? session?.user.branchId ?? null } });
+    return true;
+  })().finally(() => { refreshing = null; });
+  return refreshing;
+}
+
+async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
+  let res = await raw(path, init);
+  if (res.status === 401) {
+    if (await refresh()) res = await raw(path, init);
+    else { saveSession(null); onSignedOut(); throw new ApiError("signed-out", 401); }
+  }
+  if (!res.ok) {
+    let msg = `Server error (${res.status})`;
+    try {
+      const body = await res.json();
+      msg = body.error ?? body.message ?? (typeof body.detail === "string" ? body.detail : msg);
+    } catch { /* not JSON */ }
+    if (res.status >= 500 && res.status !== 501) throw new Offline(msg, true);   // server waking up / restarting: try again
+    throw new ApiError(msg, res.status);
+  }
+  return (await res.json()) as T;
+}
+
+async function start(path: string, body: unknown): Promise<SessionUser> {
+  let res: Response;
+  try {
+    res = await wakeFetch(`${BASE}${path}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  } catch { throw new Offline("offline"); }
+  if (!res.ok) throw new ApiError(res.status === 401 ? "wrong" : res.status === 429 ? "locked" : `Server error (${res.status})`, res.status);
+  const s = (await res.json()) as Session;
+  saveSession({ accessToken: s.accessToken, refreshToken: s.refreshToken, user: s.user });
+  return s.user;
+}
+export const signInPin = (staffCode: string, pin: string): Promise<SessionUser> => start("/auth/staff-pin", { staffCode: staffCode.trim(), pin });
+export const signInPassword = (username: string, password: string): Promise<SessionUser> => start("/auth/login", { username: username.trim(), password });
+
+export async function signOut(): Promise<void> {
+  try { await api("/auth/logout", { method: "POST" }); } catch { /* expired or offline: nothing to revoke */ }
+  saveSession(null);
+  write(QKEY, null);
+  queue = [];
+}
+
+/* ---------- reads ---------- */
+
+export const getFloor = (): Promise<Floor> => api<Floor>("/floor");
+export const getMenu = (): Promise<Menu> => api<Menu>("/floor/menu");
+export const getOrder = (id: string): Promise<Order> => api<Order>(`/floor/orders/${encodeURIComponent(id)}`);
+export const getBranches = async (): Promise<{ id: string; name: string }[]> => (await api<{ branches: { id: string; name: string }[] }>("/auth/me")).branches;
+
+/** A direct (not queued) write, for screens that wait for the answer. */
+export const call = <T>(method: "POST" | "PUT", path: string, body: unknown): Promise<T> => api<T>(path, { method, body: JSON.stringify(body) });
+
+/* ---------- writes: the queue ---------- */
+
+export interface Action {
+  key: string;                 // Idempotency-Key
+  orderId: string;
+  method: "POST" | "PUT";
+  path: string;
+  body: unknown;
+  /** what to tell the waiter if the server refuses it */
+  label: string;
+}
+
+const QKEY = "seer.waiter.queue";
+let queue: Action[] = read<Action[]>(QKEY) ?? [];
+let running = false;
+let timer: number | undefined;
+let serverErrors = 0;           // a 5xx is retried a few times, then treated as a refusal (so a broken request can't block the queue)
+
+export interface QueueEvents {
+  done(a: Action, result: unknown): void;
+  refused(a: Action, message: string): void;
+  changed(pending: number, offline: boolean): void;
+}
+let events: QueueEvents = { done() {}, refused() {}, changed() {} };
+export function onQueue(e: QueueEvents): void { events = e; }
+export const pendingCount = (): number => queue.length;
+export const pendingFor = (orderId: string): boolean => queue.some((a) => a.orderId === orderId);
+
+export function enqueue(a: Omit<Action, "key">): void {
+  queue.push({ ...a, key: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}` });
+  write(QKEY, queue);
+  events.changed(queue.length, false);
+  void drain();
+}
+
+export async function drain(): Promise<void> {
+  if (running) return;
+  running = true;
+  window.clearTimeout(timer);
+  while (queue.length) {
+    const a = queue[0];
+    try {
+      const out = await api<unknown>(a.path, { method: a.method, body: JSON.stringify(a.body), headers: { "Idempotency-Key": a.key } });
+      queue.shift();
+      serverErrors = 0;
+      write(QKEY, queue);
+      events.done(a, out);
+      events.changed(queue.length, false);
+    } catch (err) {
+      if (err instanceof Offline && !(err.serverError && ++serverErrors > 5)) {   // keep it, try again shortly
+        events.changed(queue.length, true);
+        timer = window.setTimeout(() => void drain(), 4000);
+        break;
+      }
+      // refused: drop it, and whatever else was waiting for the same check (it depended on this)
+      const msg = err instanceof Error ? err.message : String(err);
+      serverErrors = 0;
+      queue = queue.filter((x) => x !== a && x.orderId !== a.orderId);
+      write(QKEY, queue);
+      if (msg !== "signed-out") events.refused(a, msg);
+      events.changed(queue.length, false);
+    }
+  }
+  running = false;
+}
+window.addEventListener("online", () => void drain());
+
+/* ---------- live updates ---------- */
+
+/** Calls `onEvent` whenever a table in this branch changes. Reconnects by itself; `onState(false)` = fall back to polling. */
+export function connectLive(onEvent: () => void, onState: (live: boolean) => void): () => void {
+  let ws: WebSocket | null = null;
+  let stopped = false;
+  let attempt = 0;
+  let ping: number | undefined;
+  const open = async (): Promise<void> => {
+    if (stopped || !session?.user.branchId) return;
+    if (attempt > 0) { try { await refresh(); } catch { /* offline: retry below */ } }       // the access token lasts 15 minutes
+    if (stopped || !session) return;
+    try {
+      const url = new URL(WS_URL);
+      url.searchParams.set("branch", session.user.branchId ?? "");
+      url.searchParams.set("token", session.accessToken);
+      url.searchParams.set("topics", "floor");
+      ws = new WebSocket(url);
+    } catch { onState(false); return; }
+    ws.onopen = () => { attempt = 0; onState(true); ping = window.setInterval(() => { try { ws?.send("ping"); } catch { /* closing */ } }, 25000); };
+    ws.onmessage = () => onEvent();
+    ws.onclose = () => {
+      window.clearInterval(ping);
+      onState(false);
+      if (!stopped) window.setTimeout(() => void open(), Math.min(30000, 1500 * 2 ** attempt++));
+    };
+    ws.onerror = () => ws?.close();
+  };
+  void open();
+  return () => { stopped = true; window.clearInterval(ping); ws?.close(); };
+}
+
+export const cache = { read, write };
+
+================
+File: waiter/src/help.ts
+================
+/* Help & support for this app: what the role does, common problems, who to ask.
+   Opens over the screen from the ? button in the header. */
+
+import { installSupport, type HelpContent, type Translate, type Who } from "./support";
+import { t } from "./i18n";
+import { sessionUser } from "./api";
+
+/** Role codes → the names people use. */
+export const ROLE_NAME: Record<string, string> = {
+  OWNER: "Owner", ADMIN: "System Admin", BRANCH_MANAGER: "Branch manager", ACCOUNTANT: "Accountant", HR_OFFICER: "HR officer",
+  INVENTORY_CLERK: "Inventory clerk", SALES_STAFF: "Cashier", KITCHEN_STAFF: "Kitchen staff", WAITER: "Waiter",
+};
+
+export const CONTENT: HelpContent = {
+  app: "Waiter",
+  intro: "For waiters: your tables, their orders, the kitchen and the bill, on your phone.",
+  steps: [
+    { title: "Sign in with your staff code and PIN", body: "Your staff code is on your badge, for example W-101." },
+    { title: "Open a table", body: "Tap a free table and enter the number of guests." },
+    { title: "Take the order", body: "Add items, then send them now, or hold a course and send it later. Items not yet sent are shown apart from sent ones." },
+    { title: "Serve", body: "When the kitchen marks food ready, the table shows Ready. Mark the items served." },
+    { title: "Close the bill", body: "Request the bill. You can take telebirr or CBE Birr yourself; cash goes to the cashier." },
+    { title: "Hand over at the end of your shift", body: "Transfer your open tables to the waiter taking over." },
+  ],
+  faqs: [
+    { q: "The phone lost connection.", a: "Keep working. Your actions are kept on the phone and sent when it reconnects; the banner shows how many are waiting. Don't sign out while something is waiting." },
+    { q: "My PIN doesn't work.", a: "After 5 wrong tries, wait 5 minutes. If you forgot it, ask a System Admin or your branch manager for a new PIN." },
+    { q: "I sent the wrong item to the kitchen.", a: "Tell the kitchen straight away and ask your branch manager to remove it." },
+    { q: "A table isn't in My tables.", a: "It belongs to another waiter. Look under All, or ask them to transfer it to you." },
+  ],
+  contacts: [
+    { who: "Branch manager", when: "Removing sent items, discounts and table problems." },
+    { who: "Cashier", when: "Cash payments." },
+    { who: "System Admin", when: "A new PIN or password." },
+  ],
+  notHere: [
+    "Cash payments and the cash drawer — the cashier.",
+    "Closing the day, stock and reports.",
+  ],
+};
+
+const tr: Translate = (key, vars) => t(key, vars ?? {});
+
+const who = (): Who | null => {
+  const u = sessionUser();
+  return u ? { name: u.name, role: tr(ROLE_NAME[u.role] ?? u.role) } : null;
+};
+
+export function initHelp(): void {
+  installSupport(CONTENT, tr, who);
+}
+
+================
+File: waiter/src/install.ts
+================
+/* Installing the Waiter as an app on the phone (home-screen icon, full screen, opens offline). */
+
+interface InstallPrompt extends Event { prompt(): Promise<void>; userChoice: Promise<{ outcome: "accepted" | "dismissed" }> }
+
+let pending: InstallPrompt | null = null;
+let onChange: () => void = () => undefined;
+
+const standalone = (): boolean =>
+  window.matchMedia("(display-mode: standalone)").matches || (navigator as unknown as { standalone?: boolean }).standalone === true;
+const isIos = (): boolean => /iphone|ipad|ipod/i.test(navigator.userAgent);
+
+/** "ready": the phone can install it now · "ios": must be added from the Share menu · "no": already installed or not supported. */
+export function installState(): "ready" | "ios" | "no" {
+  if (standalone()) return "no";
+  if (pending) return "ready";
+  return isIos() ? "ios" : "no";
+}
+
+export async function install(): Promise<boolean> {
+  if (!pending) return false;
+  const p = pending; pending = null;
+  await p.prompt();
+  const { outcome } = await p.userChoice;
+  onChange();
+  return outcome === "accepted";
+}
+
+export function initInstall(changed: () => void): void {
+  onChange = changed;
+  window.addEventListener("beforeinstallprompt", (e) => { e.preventDefault(); pending = e as InstallPrompt; onChange(); });
+  window.addEventListener("appinstalled", () => { pending = null; onChange(); });
+  // the service worker is what lets the installed app open without a signal
+  const dev = (import.meta as unknown as { env?: { DEV?: boolean } }).env?.DEV;
+  const native = "Capacitor" in window;   // the packaged Android app ships its own files, so it needs no service worker
+  if ("serviceWorker" in navigator && !dev && !native) window.addEventListener("load", () => { void navigator.serviceWorker.register("/sw.js").catch(() => undefined); });
+}
+
+================
+File: waiter/src/main.ts
+================
+import { startAutoRefresh } from "./refresh";
+import "./style.css";
+import { initHelp } from "./help";
+import { initInstall, install } from "./install";
+import * as api from "./api";
+import { setLang, t } from "./i18n";
+import * as S from "./store";
+import { state } from "./store";
+import { renderApp, signInUi } from "./ui";
+import type { Lang, PayMethod } from "./types";
+
+const app = document.querySelector<HTMLElement>("#app")!;
+const $ = <T extends HTMLElement = HTMLInputElement>(sel: string): T | null => document.querySelector<T>(sel);
+
+/* ---------- rendering (keeps scroll positions, focus and the caret) ---------- */
+
+function render(): void {
+  const scroll = new Map<string, number>();
+  const sideways = (k: string): boolean => k === "cats" || k === "areas";
+  document.querySelectorAll<HTMLElement>("[data-scroll]").forEach((el) => scroll.set(el.dataset.scroll!, sideways(el.dataset.scroll!) ? el.scrollLeft : el.scrollTop));
+  const active = document.activeElement as HTMLInputElement | null;
+  const focusId = active?.id, caret = active && "selectionStart" in active ? active.selectionStart : null;
+  document.documentElement.dataset.theme = state.dark ? "dark" : "light";
+  app.innerHTML = renderApp();
+  document.querySelectorAll<HTMLElement>("[data-scroll]").forEach((el) => {
+    const v = scroll.get(el.dataset.scroll!);
+    if (v) { if (sideways(el.dataset.scroll!)) el.scrollLeft = v; else el.scrollTop = v; }
+  });
+  if (focusId) {
+    const el = document.getElementById(focusId) as HTMLInputElement | null;
+    if (el) { el.focus({ preventScroll: true }); if (caret !== null) { try { el.setSelectionRange(caret, caret); } catch { /* not a text field */ } } }
+  }
+}
+S.onChange(render);
+setLang(state.lang);
+
+/* ---------- starting and stopping ---------- */
+
+let stopLive: (() => void) | null = null;
+let poll: number | undefined;
+
+function start(): void {
+  state.loading = true;
+  void S.loadFloor();
+  void S.loadMenu();
+  void api.drain();
+  void api.getBranches().then((b) => {
+    state.branches = b;
+    if (!api.sessionUser()?.branchId && b[0]) { api.setBranch(b[0].id); void S.loadFloor(); void S.loadMenu(); }
+  }, () => {});
+  stopLive?.();
+  stopLive = api.connectLive(S.refreshSoon, (live) => { if (state.live !== live) { state.live = live; render(); } });
+  window.clearInterval(poll);
+  // a safety net under the live feed: quick when it is down, slow when it is up; also keeps the timers moving
+  poll = window.setInterval(() => { if (document.visibilityState === "visible") { if (!state.live || Date.now() % 60000 < 15000) void S.loadFloor(); else render(); } }, 15000);
+}
+
+function stop(): void {
+  stopLive?.(); stopLive = null;
+  window.clearInterval(poll);
+  state.floor = null; state.orderId = null; state.sheet = null; state.branches = [];
+  api.cache.write("seer.waiter.floor", null);
+}
+api.onSessionLost(() => { stop(); render(); auto.sync(); });
+
+/* The Refresh button (and a reload when the phone comes back): floor, open order and menu. The live feed and the
+   15 s poll above keep it current otherwise; a failed refresh says so on the button. */
+const auto = startAutoRefresh({
+  enabled: () => !!api.sessionUser(),
+  lang: () => state.lang,
+  busy: () => !!state.sheet,
+  everyMs: 60_000,
+  bottom: 140,
+  reload: async () => {
+    await S.loadFloor();
+    if (state.offline || state.floorError) throw new Error(state.floorError || "offline");
+    await S.loadMenu();
+    if (state.orderId) await S.loadOrder(state.orderId);
+    return true;
+  },
+  redraw: () => render(),
+});
+document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible" && api.sessionUser()) { S.refreshSoon(); void api.drain(); } });
+
+function signInMessage(err: unknown, pin: boolean): string {
+  if (err instanceof api.Offline) return t("Cannot reach the server. It may be waking up — try again in a minute.");
+  const m = err instanceof Error ? err.message : String(err);
+  if (m === "wrong") return t(pin ? "Wrong staff code or PIN." : "Wrong username or password.");
+  if (m === "locked") return t("Too many wrong PINs. Wait five minutes and try again.");
+  return m;
+}
+
+document.addEventListener("submit", (e) => {
+  e.preventDefault();
+  if ((e.target as HTMLElement).id !== "signIn" || signInUi.busy) return;
+  const first = $("#siFirst")?.value ?? "", secret = $("#siSecret")?.value ?? "";
+  const pin = signInUi.mode === "pin";
+  signInUi.first = first;
+  if (!first.trim() || !secret) { signInUi.message = t(pin ? "Enter your staff code and PIN." : "Enter your username and password."); render(); return; }
+  signInUi.busy = true; signInUi.message = ""; render();
+  (pin ? api.signInPin(first, secret) : api.signInPassword(first, secret)).then(
+    () => { signInUi.busy = false; signInUi.first = ""; start(); render(); },
+    (err) => { signInUi.busy = false; signInUi.message = signInMessage(err, pin); render(); $("#siSecret")?.focus(); },
+  );
+});
+
+/* ---------- inputs ---------- */
+
+document.addEventListener("input", (e) => {
+  const el = e.target as HTMLInputElement;
+  const s = state.sheet;
+  if (el.id === "menuSearch") { state.menuSearch = el.value; render(); }
+  else if (el.id === "payAmount" && s?.kind === "pay") s.amount = el.value;
+  else if (el.id === "payRef" && s?.kind === "pay") s.reference = el.value;
+  else if (el.id === "voidOther" && s?.kind === "void") { s.other = el.value; if (el.value) s.reason = ""; }
+  else if (el.id === "setupCount" && s?.kind === "setup") s.count = el.value;
+  else if (el.id === "setupName" && s?.kind === "setup") s.name = el.value;
+});
+
+document.addEventListener("change", (e) => {
+  const el = e.target as HTMLSelectElement;
+  if (el.id === "branchSel") { api.setBranch(el.value); state.sheet = null; state.floor = null; state.loading = true; render(); start(); }
+});
+
+/** The kitchen note is typed in a sheet that re-renders on every tap: keep what was typed. */
+function syncDraftNote(): void {
+  const s = state.sheet, note = $("#draftNote");
+  if (s?.kind === "item" && note) {
+    const d = S.draftsOf(state.orderId).find((x) => x.id === s.draftId);
+    if (d && d.note !== note.value.trim()) S.changeDraft(d.id, { note: note.value.trim() });
+  }
+}
+
+/* ---------- taps ---------- */
+
+const acts: Record<string, (id: string) => void> = {
+  "signin-mode": () => { signInUi.mode = signInUi.mode === "pin" ? "password" : "pin"; signInUi.message = ""; signInUi.first = ""; render(); $("#siFirst")?.focus(); },
+  lang: (id) => { state.lang = id as Lang; setLang(state.lang); S.savePrefs(); render(); },
+  dark: () => { state.dark = !state.dark; S.savePrefs(); render(); },
+  install: () => { void install(); },
+  profile: () => { state.sheet = { kind: "profile" }; render(); },
+  "sign-out": () => { void api.signOut().then(() => { stop(); render(); }); },
+  reload: () => { state.loading = true; state.floorError = ""; render(); void S.loadFloor(); },
+  filter: (id) => { state.filter = id as S.Filter; state.picking = false; S.savePrefs(); render(); },
+  view: (id) => { state.view = id as S.View; state.picking = false; state.picked = null; S.savePrefs(); render(); },
+  "new-order": () => { state.view = "tables"; state.picking = true; state.picked = null; render(); },
+  area: (id) => { state.area = id; render(); },
+  "open-picked": () => {
+    const tb = state.picked ? S.tableOf(state.picked) : undefined;
+    if (!tb || tb.order) { state.picked = null; render(); return; }
+    state.sheet = { kind: "guests", tableId: tb.id, guests: Math.min(2, tb.seats || 2) }; render();
+  },
+  "sheet-close": () => { syncDraftNote(); state.sheet = null; render(); },
+  back: () => { state.orderId = null; state.sheet = null; state.picked = null; state.picking = false; render(); S.refreshSoon(); },
+
+  // floor
+  table: (id) => {
+    const tb = S.tableOf(id);
+    if (!tb) return;
+    if (tb.order) { state.picked = null; state.picking = false; S.showOrder(tb.order.id); }
+    else { state.picked = state.picked === id ? null : id; render(); }        // a free table: choose it, then confirm below
+  },
+  "table-menu": (id) => { state.sheet = { kind: "table", tableId: id }; render(); },
+  "tm-bill": (id) => { const tb = S.tableOf(id); if (tb) S.requestBillFor(tb); },
+  "tm-transfer": (id) => { const o = S.tableOf(id)?.order; if (o) { state.sheet = { kind: "transfer", orderId: o.id }; render(); } },
+  "tm-move": (id) => { const o = S.tableOf(id)?.order; if (o) { state.sheet = { kind: "move", orderId: o.id }; render(); } },
+  "guests-set": (id) => { if (state.sheet?.kind === "guests") { state.sheet.guests = Number(id); acts["guests-ok"](""); } },
+  "guests-step": (id) => { if (state.sheet?.kind === "guests") { state.sheet.guests = Math.max(1, Math.min(60, state.sheet.guests + Number(id))); render(); } },
+  "guests-ok": () => {
+    const s = state.sheet;
+    if (s?.kind !== "guests") return;
+    const o = s.orderId ? S.orders[s.orderId] : null;
+    if (o) S.updateCheck(o, { guests: s.guests });
+    else { state.picked = null; state.picking = false; S.openTable(s.tableId, s.guests); }
+  },
+
+  // order: menu
+  tab: (id) => { state.tab = id as "menu" | "check"; render(); },
+  cat: (id) => { state.category = id; state.menuSearch = ""; render(); },
+  fasting: () => { state.fastingOnly = !state.fastingOnly; render(); },
+  course: (id) => { state.course = Number(id); render(); },
+  pick: (id) => S.pick(id),
+  "draft-plus": (id) => { syncDraftNote(); const d = S.draftsOf(state.orderId).find((x) => x.id === id); if (d) S.changeDraft(id, { qty: d.qty + 1 }); },
+  "draft-minus": (id) => {
+    syncDraftNote();
+    const d = S.draftsOf(state.orderId).find((x) => x.id === id);
+    if (!d) return;
+    if (d.qty <= 1 && state.sheet?.kind === "item") state.sheet = null;
+    S.changeDraft(id, { qty: d.qty - 1 });
+  },
+  "draft-edit": (id) => { state.sheet = { kind: "item", draftId: id }; render(); },
+  "draft-course": (id) => { syncDraftNote(); if (state.sheet?.kind === "item") S.changeDraft(state.sheet.draftId, { course: Number(id) }); },
+  "draft-mod": (id) => {
+    syncDraftNote();
+    const s = state.sheet;
+    const d = s?.kind === "item" ? S.draftsOf(state.orderId).find((x) => x.id === s.draftId) : null;
+    if (d) S.changeDraft(d.id, { mods: d.mods.includes(id) ? d.mods.filter((m) => m !== id) : [...d.mods, id] });
+  },
+  "draft-remove": (id) => { state.sheet = null; S.changeDraft(id, null); },
+  "draft-done": () => { syncDraftNote(); state.sheet = null; render(); },
+  send: () => {
+    const courses = new Set(S.draftsOf(state.orderId).map((d) => d.course));
+    if (courses.size > 1) { state.sheet = { kind: "send" }; render(); } else S.saveDrafts("ALL");
+  },
+  "send-all": () => S.saveDrafts("ALL"),
+  "send-first": (id) => S.saveDrafts([Number(id)]),
+  hold: () => S.saveDrafts("NONE"),
+
+  // order: check
+  fire: (id) => S.fireHeld(id === "all" ? null : Number(id)),
+  served: () => S.markServed(),
+  "line-remove": (id) => {
+    const l = S.order()?.lines.find((x) => x.id === id);
+    if (!l) return;
+    if (l.state === "HELD") S.removeLine(id);
+    else { state.sheet = { kind: "void", lineId: id, reason: "", other: "" }; render(); }
+  },
+  "void-reason": (id) => { if (state.sheet?.kind === "void") { state.sheet.reason = id; state.sheet.other = ""; render(); } },
+  "void-ok": () => {
+    const s = state.sheet;
+    if (s?.kind !== "void") return;
+    const reason = (s.other.trim() || s.reason).trim();
+    if (!reason) { $("#voidOther")?.focus(); return; }
+    S.removeLine(s.lineId, reason);
+  },
+  bill: () => S.requestBill(true),
+  "bill-off": () => S.requestBill(false),
+  pay: () => {
+    const o = S.order();
+    if (!o) return;
+    if (S.draftsOf(o.id).length || o.lines.some((l) => l.state === "HELD")) { S.toast(t("Send or remove the new and held items first."), true); return; }
+    state.sheet = { kind: "pay", orderId: o.id, method: "TELEBIRR", amount: String(o.due), reference: "", error: "" };
+    render();
+  },
+  "pay-method": (id) => { if (state.sheet?.kind === "pay") { state.sheet.method = id as PayMethod; state.sheet.error = ""; render(); } },
+  "pay-ok": () => {
+    const s = state.sheet;
+    const o = s?.kind === "pay" ? S.orders[s.orderId] : null;
+    if (s?.kind !== "pay" || !o) return;
+    const amount = Number(s.amount.replace(/,/g, ""));
+    if (!(amount > 0) || amount > o.due + 0.004) { s.error = t("Enter an amount up to {due}.", { due: `ETB ${o.due.toLocaleString("en-US")}` }); render(); return; }
+    if (s.method !== "CASH" && !s.reference.trim()) { s.error = t("Enter the transaction ID from the guest's phone."); render(); $("#payRef")?.focus(); return; }
+    S.pay(o, s.method, amount, s.reference);
+  },
+  "order-menu": () => { state.sheet = { kind: "orderMenu" }; render(); },
+  "om-guests": () => { const o = S.order(); if (o) { state.sheet = { kind: "guests", tableId: o.tableId, orderId: o.id, guests: o.guests || 2 }; render(); } },
+  "om-note": () => { const o = S.order(); if (o) { state.sheet = { kind: "note", orderId: o.id }; render(); $("#tableNote")?.focus(); } },
+  "om-transfer": () => { const o = S.order(); if (o) { state.sheet = { kind: "transfer", orderId: o.id }; render(); } },
+  "om-move": () => { const o = S.order(); if (o) { state.sheet = { kind: "move", orderId: o.id }; render(); } },
+  "om-close": () => { const o = S.order(); if (o) S.closeEmpty(o); },
+  "note-ok": () => { const o = S.order(); if (o) S.updateCheck(o, { note: $("#tableNote")?.value ?? "" }); },
+  "transfer-to": (id) => { if (state.sheet?.kind === "transfer") S.transfer(state.sheet.orderId, { waiterId: id }); },
+  "move-to": (id) => { if (state.sheet?.kind === "move") S.transfer(state.sheet.orderId, { tableId: id }); },
+
+  // tables setup (managers)
+  setup: () => { state.sheet = { kind: "setup", count: "12", name: "", error: "", busy: false }; render(); },
+  "setup-create": () => setup((s) => {
+    const n = Number(s.count);
+    if (!Number.isInteger(n) || n < 1 || n > 80) throw new Error("1–80");
+    return S.addTables(Array.from({ length: n }, (_, i) => `T${i + 1}`));
+  }),
+  "setup-add": () => setup((s) => { if (!s.name.trim()) throw new Error(t("Table name")); const name = s.name; s.name = ""; return S.addTables([name]); }),
+  "setup-rename": (id) => {
+    const tb = S.tableOf(id);
+    const name = tb ? window.prompt(t("Table name"), tb.name) : null;       // a rare, manager-only action: the system prompt is enough
+    if (name && name.trim() && name.trim() !== tb!.name) setup(() => S.editTable(id, { name: name.trim() }));
+  },
+  "setup-remove": (id) => setup(() => S.editTable(id, { active: false })),
+};
+
+function setup(fn: (s: Extract<S.Sheet, { kind: "setup" }>) => Promise<void>): void {
+  const s = state.sheet;
+  if (s?.kind !== "setup" || s.busy) return;
+  s.busy = true; s.error = "";
+  let job: Promise<void>;
+  try { job = fn(s); } catch (err) { s.busy = false; s.error = err instanceof Error ? err.message : String(err); render(); return; }
+  render();
+  job.then(() => { s.busy = false; render(); }, (err: unknown) => {
+    s.busy = false;
+    s.error = err instanceof api.Offline ? t("Cannot reach the server. It may be waking up — try again in a minute.") : err instanceof Error ? err.message : String(err);
+    render();
+  });
+}
+
+document.addEventListener("click", (e) => {
+  const el = (e.target as HTMLElement).closest<HTMLElement>("[data-act]");
+  if (!el || (el as HTMLButtonElement).disabled) return;
+  acts[el.dataset.act!]?.(el.dataset.id ?? "");
+});
+
+// long-press (or right-click) on a table = its menu
+document.addEventListener("contextmenu", (e) => {
+  const el = (e.target as HTMLElement).closest<HTMLElement>(".wcard, .tbl");
+  const tb = el?.classList.contains("tbl") ? S.tableOf(el.dataset.id ?? "") : undefined;
+  if (tb?.order && (tb.order.waiterId === S.me()?.id || S.me()?.canManage)) { e.preventDefault(); acts["table-menu"](tb.id); return; }
+  const more = el?.querySelector<HTMLElement>(".tmore");
+  if (more) { e.preventDefault(); acts["table-menu"](more.dataset.id ?? ""); }
+});
+document.addEventListener("keydown", (e) => { if (e.key === "Escape" && state.sheet) acts["sheet-close"](""); });
+
+if (api.isConfigured && api.sessionUser()) start();
+render();
+
+initHelp();
+initInstall(render);
+
+================
+File: waiter/src/refresh.ts
+================
+/* =========================================================
+   Auto-refresh, the same in every SEER app (no button: it just updates).
+   MASTER COPY: apps/shared/refresh.ts. Each app has a copy at
+   src/refresh.ts (like support.ts); change this one and copy it.
+
+   - Reloads the app's data every `everyMs` while the tab is visible,
+     straight away when the tab comes back or the network returns.
+   - If a reload fails (no network, server asleep) it tries again
+     after 10 seconds instead of waiting for the next round.
+   - Never redraws while someone is typing, a dialog is open or the
+     app says it is busy (a save still on its way): it waits, then redraws.
+   ========================================================= */
+
+export interface AutoRefreshOptions {
+  /** fetch fresh data into the app's store; return false when nothing changed (skips the redraw) */
+  reload: () => Promise<boolean | void>;
+  /** draw the current screen again */
+  redraw: () => void;
+  /** live mode and signed in: only then is anything fetched */
+  enabled: () => boolean;
+  /** kept for the callers; the refresh has no text of its own any more */
+  lang?: () => string;
+  /** a save is on its way, or the app has a form/dialog open: wait */
+  busy?: () => boolean;
+  everyMs?: number;
+  /** no longer used (there is no button) */
+  corner?: "left" | "right";
+  bottom?: number;
+}
+
+const RETRY_MS = 10_000;
+
+function typing(): boolean {
+  const a = document.activeElement as HTMLElement | null;
+  return !!a && (a.tagName === "INPUT" || a.tagName === "TEXTAREA" || a.tagName === "SELECT" || a.isContentEditable);
+}
+
+function dialogOpen(): boolean {
+  return !!document.querySelector('dialog[open], [role="dialog"], [aria-modal="true"], .modal.open');
+}
+
+export interface AutoRefresh {
+  /** reload now */
+  now: () => Promise<void>;
+  /** kept for the callers (nothing to show any more) */
+  sync: () => void;
+}
+
+export function startAutoRefresh(o: AutoRefreshOptions): AutoRefresh {
+  const every = o.everyMs ?? 20_000;
+  let last = 0;
+  let loading = false;
+  let waiting = false;        // fresh data arrived while the screen couldn't be redrawn
+  let retry: number | undefined;
+
+  const canRedraw = (): boolean => !typing() && !dialogOpen() && !(o.busy?.() ?? false);
+
+  function redrawWhenFree(): void {
+    if (!waiting || !canRedraw()) return;
+    waiting = false;
+    const y = window.scrollY;
+    o.redraw();
+    window.scrollTo(0, y);
+  }
+
+  async function now(): Promise<void> {
+    if (!o.enabled() || loading || document.hidden) return;
+    if (o.busy?.() ?? false) return;                    // a save is on its way: next time
+    loading = true;
+    window.clearTimeout(retry);
+    try {
+      const changed = await o.reload();
+      last = Date.now();
+      if (changed !== false) waiting = true;
+    } catch {
+      retry = window.setTimeout(() => void now(), RETRY_MS);   // offline or asleep: keep the last data, try again soon
+    } finally {
+      loading = false;
+    }
+    redrawWhenFree();
+  }
+
+  window.setInterval(() => void now(), every);
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && Date.now() - last > Math.min(every, 15_000)) void now();
+  });
+  window.addEventListener("online", () => void now());
+  document.addEventListener("focusout", () => window.setTimeout(redrawWhenFree, 0));
+  document.addEventListener("click", () => window.setTimeout(redrawWhenFree, 50));
+
+  return { now, sync: () => undefined };
+}
+
+================
+File: waiter/src/store.ts
+================
+/* =========================================================
+   What the app knows, and everything a waiter can do.
+
+   The screen changes at once; the change is then queued for the
+   server (see api.ts). New items are picked on the phone first
+   (drafts) and only reach the check when the waiter taps Send or
+   Hold — so taking an order never waits for the network.
+   ========================================================= */
+
+import * as api from "./api";
+import { t } from "./i18n";
+import type { Draft, Floor, FloorTable, Lang, Menu, Order, OrderLine, PayMethod } from "./types";
+
+export type Filter = "mine" | "all";
+export type View = "tables" | "waiting";
+export type Sheet =
+  | { kind: "guests"; tableId: string; orderId?: string; guests: number }
+  | { kind: "item"; draftId: string }
+  | { kind: "send" }
+  | { kind: "void"; lineId: string; reason: string; other: string }
+  | { kind: "transfer"; orderId: string }
+  | { kind: "move"; orderId: string }
+  | { kind: "note"; orderId: string }
+  | { kind: "pay"; orderId: string; method: PayMethod; amount: string; reference: string; error: string }
+  | { kind: "table"; tableId: string }
+  | { kind: "orderMenu" }
+  | { kind: "profile" }
+  | { kind: "setup"; count: string; name: string; error: string; busy: boolean };
+
+interface Prefs { lang: Lang; dark: boolean; filter: Filter; view?: View }
+const prefs = api.cache.read<Prefs>("seer.waiter.prefs") ?? { lang: "en", dark: true, filter: "all" };
+
+export const state = {
+  lang: prefs.lang,
+  dark: prefs.dark,
+  filter: (prefs.filter === "mine" ? "mine" : "all") as Filter,
+  /** bottom tab: the floor plan, or the list of open tables that need something */
+  view: (prefs.view === "waiting" ? "waiting" : "tables") as View,
+  /** "New order": the floor plan waits for a free table to be chosen */
+  picking: false,
+  /** the free table chosen on the floor plan, opened with the button under it */
+  picked: null as string | null,
+  /** room / area of the floor plan ("" = all) */
+  area: "",
+  floor: api.cache.read<Floor>("seer.waiter.floor"),
+  floorError: "",
+  loading: false,
+  menu: api.cache.read<Menu>("seer.waiter.menu"),
+  branches: [] as { id: string; name: string }[],
+  /** floor, or one table's check */
+  orderId: null as string | null,
+  tab: "menu" as "menu" | "check",
+  category: "ALL",
+  fastingOnly: false,
+  menuSearch: "",
+  course: 1,
+  sheet: null as Sheet | null,
+  toast: null as { text: string; bad: boolean } | null,
+  live: false,
+  offline: false,
+  pending: api.pendingCount(),
+};
+
+export const orders: Record<string, Order> = {};
+/** picked, not yet saved */
+export const drafts: Record<string, Draft[]> = api.cache.read("seer.waiter.drafts") ?? {};
+/** saved by the waiter, still on their way to the server */
+export const sending: Record<string, Draft[]> = api.cache.read("seer.waiter.sending") ?? {};
+
+let render: () => void = () => {};
+export function onChange(fn: () => void): void { render = fn; }
+const persist = (): void => { api.cache.write("seer.waiter.drafts", drafts); api.cache.write("seer.waiter.sending", sending); };
+export function savePrefs(): void { api.cache.write("seer.waiter.prefs", { lang: state.lang, dark: state.dark, filter: state.filter, view: state.view }); }
+
+const newId = (p: string): string => `${p}-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+export const me = () => state.floor?.me ?? null;
+export const order = (): Order | null => (state.orderId ? orders[state.orderId] ?? null : null);
+export const tableOf = (id: string): FloorTable | undefined => state.floor?.tables.find((x) => x.id === id);
+export const canEdit = (o: Order | null): boolean => !!o && !!me() && (o.waiterId === me()!.id || me()!.canManage);
+export const isOpen = (o: Order | null): boolean => !!o && (o.orderStatus === "OPEN" || o.orderStatus === "SENT");
+export const item = (id: string) => state.menu?.items.find((i) => i.id === id);
+
+/** The rooms of this branch (tables without one are in the main room). */
+export const areas = (): string[] => [...new Set((state.floor?.tables ?? []).map((x) => x.area?.trim() || t("Main room")))];
+const inScope = (tb: FloorTable): boolean =>
+  (state.filter === "all" || tb.order?.waiterId === me()?.id) && (!state.area || (tb.area?.trim() || t("Main room")) === state.area);
+/** Tables on the floor plan: "New order" shows only the free ones. */
+export const visibleTables = (): FloorTable[] =>
+  (state.floor?.tables ?? []).filter((tb) => (state.picking ? tb.status === "FREE" : inScope(tb)));
+/** Open tables, the ones that need the waiter first. */
+export const waitingTables = (): FloorTable[] => {
+  const rank: Record<string, number> = { READY: 0, BILL: 1, IN_KITCHEN: 2, SEATED: 3, SERVED: 4 };
+  return (state.floor?.tables ?? []).filter((tb) => tb.order && tb.status !== "FREE" && (state.filter === "all" || tb.order.waiterId === me()?.id))
+    .sort((a, b) => (rank[a.status] ?? 9) - (rank[b.status] ?? 9) || (a.order!.openedAt < b.order!.openedAt ? -1 : 1));
+};
+
+let toastTimer: number | undefined;
+export function toast(text: string, bad = false): void {
+  state.toast = { text, bad };
+  window.clearTimeout(toastTimer);
+  toastTimer = window.setTimeout(() => { state.toast = null; render(); }, bad ? 6000 : 2600);
+  render();
+}
+
+/* ---------- loading ---------- */
+
+let floorBusy = false, floorAgain = false;
+export async function loadFloor(): Promise<void> {
+  if (floorBusy) { floorAgain = true; return; }       // something changed while we were asking: ask once more afterwards
+  floorBusy = true;
+  try {
+    const before = state.floor;
+    const f = await api.getFloor();
+    // tell the waiter when the kitchen has food for one of their tables
+    for (const tb of f.tables) {
+      const was = before?.tables.find((x) => x.id === tb.id);
+      if (tb.status === "READY" && was && was.status !== "READY" && tb.order?.waiterId === f.me.id) {
+        toast(t("Food is ready for {table}", { table: tb.name }));
+        try { navigator.vibrate?.([120, 60, 120]); } catch { /* not supported */ }
+      }
+    }
+    state.floor = f;
+    state.floorError = "";
+    state.offline = false;
+    api.cache.write("seer.waiter.floor", f);
+  } catch (err) {
+    if (err instanceof api.Offline) state.offline = true;
+    else if (err instanceof api.ApiError && err.status === 403) state.floorError = "no-access";
+    else if (!(err instanceof api.ApiError && err.status === 401)) state.floorError = err instanceof Error ? err.message : String(err);
+  }
+  floorBusy = false;
+  state.loading = false;
+  render();
+  if (floorAgain) { floorAgain = false; void loadFloor(); }
+}
+
+export async function loadMenu(): Promise<void> {
+  try {
+    state.menu = await api.getMenu();
+    api.cache.write("seer.waiter.menu", state.menu);
+    render();
+  } catch { /* keep the menu saved on the phone */ }
+}
+
+export async function loadOrder(id: string): Promise<void> {
+  if (api.pendingFor(id)) return;                 // our own changes are still on their way: don't overwrite them
+  try {
+    const o = await api.getOrder(id);
+    if (!api.pendingFor(id)) orders[id] = o;
+    render();
+  } catch { /* offline: keep what we have */ }
+}
+
+let refreshTimer: number | undefined;
+/** A table changed somewhere: refetch soon (several events in a row become one request). */
+export function refreshSoon(): void {
+  window.clearTimeout(refreshTimer);
+  refreshTimer = window.setTimeout(() => {
+    void loadFloor();
+    if (state.orderId) void loadOrder(state.orderId);
+  }, 250);
+}
+
+/* ---------- the queue's answers ---------- */
+
+api.onQueue({
+  done(a, result) {
+    const o = result as Order;
+    if (o && typeof o === "object" && "lines" in o) {
+      const ids = new Set(o.lines.map((l) => l.id));
+      if (sending[o.id]) {
+        sending[o.id] = sending[o.id].filter((d) => !ids.has(d.id));
+        if (!sending[o.id].length) delete sending[o.id];
+        persist();
+      }
+      if (!api.pendingFor(o.id)) orders[o.id] = o;
+      if (o.orderStatus === "PAID" && a.path.endsWith("/payments")) {
+        toast(t("{table} is paid. The table is free.", { table: o.tableName }));
+        if (state.orderId === o.id) { state.orderId = null; state.sheet = null; }
+      } else if (a.path.endsWith("/payments")) {
+        toast(t("Part paid — {due} still due.", { due: `ETB ${o.due.toLocaleString("en-US")}` }));
+      } else if (o.orderStatus === "VOIDED" && state.orderId === o.id) {
+        state.orderId = null;
+      }
+    }
+    refreshSoon();
+    render();
+  },
+  refused(a, message) {
+    // put items that never reached the check back among the new ones, so nothing the guest ordered is lost
+    if (sending[a.orderId]) {
+      drafts[a.orderId] = [...(drafts[a.orderId] ?? []), ...sending[a.orderId]];
+      delete sending[a.orderId];
+      persist();
+    }
+    delete orders[a.orderId];
+    toast(t("Not done: {reason}", { reason: `${a.label} — ${message}` }), true);
+    void loadFloor();
+    if (state.orderId === a.orderId) void api.getOrder(a.orderId).then((o) => { orders[o.id] = o; render(); }, () => { state.orderId = null; render(); });
+  },
+  changed(pending, offline) {
+    state.pending = pending;
+    if (offline) state.offline = true;
+    else if (!pending) state.offline = false;
+    render();
+  },
+});
+
+const send = (orderId: string, path: string, body: unknown, label: string, method: "POST" | "PUT" = "POST"): void =>
+  api.enqueue({ orderId, method, path, body, label });
+const op = (o: Order): string => `/floor/orders/${encodeURIComponent(o.id)}`;
+
+/* ---------- tables ---------- */
+
+export function openTable(tableId: string, guests: number): void {
+  const tb = tableOf(tableId), m = me();
+  if (!tb || !m) return;
+  const id = newId("ord"), now = new Date().toISOString();
+  orders[id] = { id, orderNumber: "…", tableId, tableName: tb.name, guests, waiterId: m.id, waiterName: m.name, openedAt: now, note: "",
+    billRequestedAt: null, orderStatus: "OPEN", status: "SEATED", total: 0, vat: 0, paid: 0, due: 0, receiptNo: null, lines: [], payments: [] };
+  tb.status = "SEATED";
+  tb.order = { id, orderNumber: "…", guests, openedAt: now, total: 0, due: 0, waiterId: m.id, waiterName: m.name, billRequestedAt: null, ready: 0, held: 0 };
+  send(id, `/floor/tables/${encodeURIComponent(tableId)}/open`, { id, guests }, t("Open {table}", { table: tb.name }));
+  state.orderId = id; state.tab = "menu"; state.sheet = null; state.course = 1; state.menuSearch = ""; state.category = "ALL";
+  render();
+}
+
+export function showOrder(id: string): void {
+  state.orderId = id;
+  state.tab = (drafts[id]?.length ?? 0) > 0 || !orders[id] || orders[id].lines.length === 0 ? "menu" : "check";
+  state.sheet = null; state.course = 1; state.menuSearch = ""; state.category = "ALL";
+  render();
+  void loadOrder(id);
+}
+
+/* ---------- picking items ---------- */
+
+export const draftsOf = (id: string | null): Draft[] => (id ? drafts[id] ?? [] : []);
+export function draftTotal(d: Draft): number {
+  const it = item(d.itemId);
+  const mods = d.mods.reduce((s, m) => s + (state.menu?.modifiers.find((x) => x.id === m)?.priceDelta ?? 0), 0);
+  return ((it?.price ?? 0) + mods) * d.qty;
+}
+
+export function pick(itemId: string): void {
+  const id = state.orderId;
+  if (!id) return;
+  const list = (drafts[id] ??= []);
+  const same = list.find((d) => d.itemId === itemId && d.course === state.course && !d.mods.length && !d.note);
+  if (same) same.qty += 1;
+  else list.push({ id: newId("ol"), itemId, qty: 1, course: state.course, mods: [], note: "" });
+  persist();
+  render();
+}
+
+export function changeDraft(draftId: string, change: Partial<Draft> | null): void {
+  const id = state.orderId;
+  if (!id || !drafts[id]) return;
+  const d = drafts[id].find((x) => x.id === draftId);
+  if (!d) return;
+  if (change === null || (change.qty !== undefined && change.qty <= 0)) drafts[id] = drafts[id].filter((x) => x !== d);
+  else Object.assign(d, change);
+  if (!drafts[id].length) delete drafts[id];
+  persist();
+  render();
+}
+
+/** Save the new items to the check. fire: everything, nothing (hold), or only some courses. */
+export function saveDrafts(fire: "ALL" | "NONE" | number[]): void {
+  const o = order();
+  const list = draftsOf(state.orderId);
+  if (!o || !list.length) return;
+  sending[o.id] = [...(sending[o.id] ?? []), ...list];
+  delete drafts[o.id];
+  persist();
+  send(o.id, `${op(o)}/items`, {
+    lines: list.map((d) => ({ id: d.id, menu_item_id: d.itemId, quantity: d.qty, course: d.course, note: d.note || null,
+      modifiers: d.mods.map((m) => ({ modifier_id: m })) })),
+    fire,
+  }, t("Send to kitchen"));
+  state.sheet = null; state.tab = "check";
+  toast(navigator.onLine === false ? t("Saved — will send when you are back online") : fire === "NONE" ? t("Saved on the check (held)") : t("Sent to the kitchen"));
+}
+
+/* ---------- the check ---------- */
+
+const touch = (o: Order, fn: (l: OrderLine) => void): void => { o.lines.forEach(fn); };
+
+export function fireHeld(course: number | null): void {
+  const o = order();
+  if (!o) return;
+  touch(o, (l) => { if (l.state === "HELD" && (course === null || l.course === course)) l.state = "SENT"; });
+  send(o.id, `${op(o)}/fire`, course === null ? {} : { course }, t("Send to kitchen"));
+  toast(t("Sent to the kitchen"));
+}
+
+export function markServed(): void {
+  const o = order();
+  if (!o) return;
+  touch(o, (l) => { if (l.state === "READY") l.state = "SERVED"; });
+  send(o.id, `${op(o)}/served`, {}, t("Mark served"));
+  render();
+}
+
+export function removeLine(lineId: string, reason?: string): void {
+  const o = order();
+  const l = o?.lines.find((x) => x.id === lineId);
+  if (!o || !l) return;
+  if (l.state === "HELD") { o.lines = o.lines.filter((x) => x !== l); o.total -= l.total; o.due -= l.total; }
+  else { l.state = "VOIDED"; l.voidReason = reason ?? ""; o.total -= l.total; o.due -= l.total; }
+  send(o.id, `/floor/lines/${encodeURIComponent(lineId)}/remove`, { reason: reason ?? null }, t("Remove"));
+  state.sheet = null;
+  render();
+}
+
+/** From the floor's table menu, where the check itself may not be loaded yet. */
+export function requestBillFor(tb: FloorTable): void {
+  if (!tb.order) return;
+  if (tb.order.held || draftsOf(tb.order.id).length) { toast(t("Send or remove the new and held items first."), true); return; }
+  tb.status = "BILL";
+  tb.order.billRequestedAt = new Date().toISOString();
+  const o = orders[tb.order.id];
+  if (o) { o.billRequestedAt = tb.order.billRequestedAt; o.status = "BILL"; }
+  send(tb.order.id, `/floor/orders/${encodeURIComponent(tb.order.id)}/bill`, { requested: true }, t("Request bill"));
+  state.sheet = null;
+  toast(t("Bill requested — the cashier has been told"));
+}
+
+export function requestBill(requested: boolean, o = order()): void {
+  if (!o) return;
+  if (requested && (draftsOf(o.id).length || o.lines.some((l) => l.state === "HELD"))) { toast(t("Send or remove the new and held items first."), true); return; }
+  o.billRequestedAt = requested ? new Date().toISOString() : null;
+  if (requested) o.status = "BILL";
+  const tb = tableOf(o.tableId);
+  if (tb?.order) { tb.order.billRequestedAt = o.billRequestedAt; if (requested) tb.status = "BILL"; }
+  send(o.id, `${op(o)}/bill`, { requested }, t("Request bill"));
+  state.sheet = null;
+  if (requested) toast(t("Bill requested — the cashier has been told"));
+  else render();
+}
+
+export function updateCheck(o: Order, change: { guests?: number; note?: string }): void {
+  if (change.guests !== undefined) o.guests = change.guests;
+  if (change.note !== undefined) o.note = change.note;
+  send(o.id, op(o), change, t("Save"), "PUT");
+  state.sheet = null;
+  render();
+}
+
+export function transfer(orderId: string, to: { waiterId?: string; tableId?: string }): void {
+  send(orderId, `/floor/orders/${encodeURIComponent(orderId)}/transfer`, to, t("Transfer"));
+  state.sheet = null;
+  if (to.waiterId && to.waiterId !== me()?.id && !me()?.canManage) state.orderId = null;       // it is no longer mine
+  render();
+}
+
+export function closeEmpty(o: Order): void {
+  send(o.id, `${op(o)}/close`, {}, t("Close table (nothing ordered)"));
+  delete drafts[o.id];
+  persist();
+  state.sheet = null; state.orderId = null;
+  render();
+}
+
+export function pay(o: Order, method: PayMethod, amount: number, reference: string): void {
+  send(o.id, `${op(o)}/payments`, [{ method, amount, reference: reference.trim() || null, ...(method === "CASH" ? { tendered: amount } : {}) }],
+    t("Take payment"));
+  state.sheet = null;
+  render();
+}
+
+/* ---------- setting up tables (managers; sent directly, not queued) ---------- */
+
+export async function addTables(names: string[]): Promise<void> {
+  await api.call("POST", "/floor/tables", { names, seats: 4 });
+  await loadFloor();
+}
+export async function editTable(id: string, change: { name?: string; active?: boolean }): Promise<void> {
+  await api.call("PUT", `/floor/tables/${encodeURIComponent(id)}`, change);
+  await loadFloor();
+}
+
+================
+File: waiter/src/support.ts
+================
+/* =========================================================
+   SEER · Help & support
+   The same engine in every app; each app passes its own content
+   (what this role does, its common problems, who to ask).
+   Master copy: apps/shared/support.ts — copied into each app's
+   src/ because every app is built and deployed on its own.
+   ========================================================= */
+
+export type Translate = (key: string, vars?: Record<string, string | number>) => string;
+
+export interface HelpContent {
+  /** This app's name, e.g. "Finance & accounting". */
+  app: string;
+  /** One or two sentences: what this app is for and who uses it. */
+  intro: string;
+  /** How to do the main jobs, in order. */
+  steps: { title: string; body: string }[];
+  /** The problems people actually hit, with the fix. */
+  faqs: { q: string; a: string }[];
+  /** Who to go to for what. */
+  contacts: { who: string; when: string }[];
+  /** What this app deliberately does not do, and where it's done instead. */
+  notHere?: string[];
+}
+
+export interface Who { name: string; role: string; branch?: string }
+
+const BASE = (((import.meta as unknown as { env?: Record<string, string | undefined> }).env ?? {}).VITE_API_URL ?? "").trim().replace(/\/$/, "");
+
+const esc = (s: unknown): string =>
+  String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c] as string);
+
+const SVG = (d: string) =>
+  `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${d}</svg>`;
+export const HELP_ICON = SVG('<circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 1 1 3.5 2.3c-.7.3-1 .9-1 1.7M12 17h.01"/>');
+const I = {
+  steps: SVG('<path d="M9 6h11M9 12h11M9 18h11M4 6h.01M4 12h.01M4 18h.01"/>'),
+  faq: SVG('<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>'),
+  who: SVG('<circle cx="9" cy="8" r="3.5"/><path d="M2.5 20a6.5 6.5 0 0 1 13 0M16 4.5a3.5 3.5 0 0 1 0 7M21.5 20a6.5 6.5 0 0 0-4-6"/>'),
+  not: SVG('<circle cx="12" cy="12" r="9"/><path d="M5.6 5.6l12.8 12.8"/>'),
+  report: SVG('<path d="M4 21V4h11l-1 4h6v9h-9l1-4H4"/>'),
+  close: SVG('<path d="M6 6l12 12M18 6 6 18"/>'),
+};
+
+let server = "";            // result of the last connection check, included in the copied details
+let busy = false;
+
+function statusText(t: Translate): string {
+  if (!navigator.onLine) return t("This device is offline. Check the Wi-Fi or mobile data.");
+  return server || t("Not checked yet.");
+}
+
+/** The Help & support content. Shell apps show it as a page; single-screen apps inside openSupport(). */
+export function supportHtml(c: HelpContent, t: Translate, who: Who | null): string {
+  return `
+  <div class="sh">
+    <section class="sh-intro">
+      <h2>${esc(t("Help & support"))}</h2>
+      <p>${esc(t(c.intro))}</p>
+      ${who ? `<p class="sh-who">${esc(who.branch ? t("Signed in as {name} · {role} · {branch}", { name: who.name, role: who.role, branch: who.branch })
+        : t("Signed in as {name} · {role}", { name: who.name, role: who.role }))}</p>` : ""}
+    </section>
+
+    <section class="sh-card" aria-labelledby="shSteps">
+      <h3 id="shSteps">${I.steps} ${esc(t("How to use this app"))}</h3>
+      <ol class="sh-steps">${c.steps.map((s) => `<li><strong>${esc(t(s.title))}</strong><span>${esc(t(s.body))}</span></li>`).join("")}</ol>
+    </section>
+
+    <section class="sh-card" aria-labelledby="shFaq">
+      <h3 id="shFaq">${I.faq} ${esc(t("Common problems"))}</h3>
+      <div class="sh-faq">${c.faqs.map((f) => `<details><summary>${esc(t(f.q))}</summary><p>${esc(t(f.a))}</p></details>`).join("")}</div>
+    </section>
+
+    <div class="sh-two">
+      <section class="sh-card" aria-labelledby="shWho">
+        <h3 id="shWho">${I.who} ${esc(t("Who to ask"))}</h3>
+        <ul class="sh-who-list">${c.contacts.map((x) => `<li><strong>${esc(t(x.who))}</strong><span>${esc(t(x.when))}</span></li>`).join("")}</ul>
+      </section>
+      ${c.notHere?.length ? `<section class="sh-card" aria-labelledby="shNot">
+        <h3 id="shNot">${I.not} ${esc(t("Not in this app"))}</h3>
+        <ul class="sh-not">${c.notHere.map((x) => `<li>${esc(t(x))}</li>`).join("")}</ul>
+      </section>` : ""}
+    </div>
+
+    <section class="sh-card sh-report" aria-labelledby="shReport">
+      <h3 id="shReport">${I.report} ${esc(t("Report a problem"))}</h3>
+      <p>${esc(t("First check the connection. If it still doesn't work, copy the details below and send them, with what you were doing, to the person in \"Who to ask\"."))}</p>
+      <div class="sh-actions">
+        <button type="button" class="sh-btn" data-sh="ping" ${busy ? "disabled" : ""}>${esc(busy ? t("Checking…") : t("Check connection"))}</button>
+        <button type="button" class="sh-btn" data-sh="copy">${esc(t("Copy details for support"))}</button>
+      </div>
+      <p class="sh-status" id="shStatus" role="status">${esc(statusText(t))}</p>
+    </section>
+  </div>`;
+}
+
+function details(c: HelpContent, t: Translate, who: Who | null): string {
+  return [
+    `SEER · ${c.app}`,
+    who ? [who.name, who.role, who.branch].filter(Boolean).join(" · ") : "",
+    `${new Date().toLocaleString()} (${Intl.DateTimeFormat().resolvedOptions().timeZone})`,
+    `${location.href}`,
+    `Online: ${navigator.onLine ? "yes" : "no"} · ${statusText((s) => s)}`,
+    `Server: ${BASE || "demo (no server)"}`,
+    navigator.userAgent,
+    "",
+    t("What happened:"),
+    "",
+  ].filter((l, i) => l || i > 6).join("\n");
+}
+
+function setStatus(text: string): void {
+  const el = document.getElementById("shStatus");
+  if (el) el.textContent = text;
+}
+
+async function ping(t: Translate): Promise<void> {
+  if (busy) return;
+  if (!BASE) { server = t("Demo mode: this app isn't connected to a server."); setStatus(server); return; }
+  busy = true;
+  const btn = document.querySelector<HTMLButtonElement>('[data-sh="ping"]');
+  if (btn) { btn.disabled = true; btn.textContent = t("Checking…"); }
+  setStatus(t("Checking the server… it can take up to a minute if it was asleep."));
+  const start = performance.now();
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 70_000);
+  try {
+    const res = await fetch(`${BASE}/health`, { cache: "no-store", signal: ctl.signal });
+    const ms = Math.round(performance.now() - start);
+    server = res.ok
+      ? (ms > 8000 ? t("Server OK — it was asleep and took {s} s to wake up. Try again now.", { s: Math.round(ms / 1000) })
+        : t("Server OK ({ms} ms).", { ms }))
+      : t("The server answered with an error ({code}). Tell support.", { code: res.status });
+  } catch {
+    server = navigator.onLine ? t("Can't reach the server. Wait a minute and check again; if it keeps failing, tell support.")
+      : t("This device is offline. Check the Wi-Fi or mobile data.");
+  } finally {
+    clearTimeout(timer);
+    busy = false;
+    if (btn) { btn.disabled = false; btn.textContent = t("Check connection"); }
+    setStatus(server);
+  }
+}
+
+async function copy(c: HelpContent, t: Translate, who: Who | null): Promise<void> {
+  const text = details(c, t, who);
+  try {
+    await navigator.clipboard.writeText(text);
+    setStatus(t("Copied. Paste it in a message to support and add what you were doing."));
+  } catch {
+    // clipboard blocked: show the text so it can be selected by hand
+    const el = document.getElementById("shStatus");
+    if (el) {
+      el.innerHTML = `<textarea class="sh-copybox" rows="8" readonly>${esc(text)}</textarea>`;
+      el.querySelector<HTMLTextAreaElement>("textarea")?.select();
+    }
+  }
+}
+
+let wired = false;
+let current: { c: HelpContent; t: Translate; who: () => Who | null } | null = null;
+
+/** Hook up the buttons once. `who` is read when a button is pressed, so it is always current. */
+export function installSupport(c: HelpContent, t: Translate, who: () => Who | null): void {
+  current = { c, t, who };
+  if (wired) return;
+  wired = true;
+  document.addEventListener("click", (e) => {
+    const el = (e.target as HTMLElement).closest<HTMLElement>("[data-sh]");
+    if (!el || !current) return;
+    const k = el.dataset.sh;
+    if (k === "ping") { e.preventDefault(); void ping(current.t); }
+    else if (k === "copy") { e.preventDefault(); void copy(current.c, current.t, current.who()); }
+    else if (k === "close") { e.preventDefault(); closeSupport(); }
+    else if (k === "open") { e.preventDefault(); openSupport(); }
+  });
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape" && document.getElementById("shOverlay")) closeSupport(); });
+}
+
+let returnFocus: HTMLElement | null = null;
+
+/** Single-screen apps (Cashier, Kitchen, Waiter): Help opens over the screen. */
+export function openSupport(): void {
+  if (!current || document.getElementById("shOverlay")) return;
+  returnFocus = document.activeElement as HTMLElement | null;
+  const { c, t, who } = current;
+  const box = document.createElement("div");
+  box.id = "shOverlay";
+  box.className = "sh-overlay";
+  box.setAttribute("role", "dialog");
+  box.setAttribute("aria-modal", "true");
+  box.setAttribute("aria-label", t("Help & support"));
+  box.innerHTML = `<div class="sh-sheet">
+    <button type="button" class="sh-close" data-sh="close" aria-label="${esc(t("Close"))}">${I.close}</button>
+    ${supportHtml(c, t, who())}
+  </div>`;
+  document.body.appendChild(box);
+  document.body.classList.add("sh-open");
+  box.querySelector<HTMLElement>(".sh-close")?.focus();
+}
+
+export function closeSupport(): void {
+  document.getElementById("shOverlay")?.remove();
+  document.body.classList.remove("sh-open");
+  returnFocus?.focus?.();
+  returnFocus = null;
+}
+
+/** The ? button for a header. */
+export const helpButton = (t: Translate, cls = ""): string =>
+  `<button type="button" class="sh-help-btn ${cls}" data-sh="open" aria-label="${esc(t("Help & support"))}" title="${esc(t("Help & support"))}">${HELP_ICON}</button>`;
+
+================
+File: waiter/src/types.ts
+================
+export type Lang = "en" | "am" | "om";
+export type Names = Record<Lang, string>;
+
+/** Table status, worked out by the backend from the check. */
+export type TableStatus = "FREE" | "SEATED" | "IN_KITCHEN" | "READY" | "SERVED" | "BILL";
+/** Where one item is: on the check only (held), with the kitchen, ready, on the table, or voided. */
+export type LineState = "HELD" | "SENT" | "PREPARING" | "READY" | "SERVED" | "VOIDED";
+export type PayMethod = "CASH" | "TELEBIRR" | "CBE_BIRR";
+
+export interface TableOrder {
+  id: string; orderNumber: string; guests: number; openedAt: string; total: number; due: number;
+  waiterId: string | null; waiterName: string | null; billRequestedAt: string | null; ready: number; held: number;
+}
+export interface FloorTable { id: string; name: string; seats: number; area: string | null; status: TableStatus; order?: TableOrder }
+export interface Me { id: string; name: string; role: string; canManage: boolean; canSetup: boolean; canCash: boolean }
+export interface Floor {
+  serverTime: string; branch: { id: string; name: string }; tables: FloorTable[];
+  waiters: { id: string; name: string; role: string }[]; me: Me;
+}
+
+export interface MenuItem { id: string; name: Names; category: string; price: number; fasting: boolean; beverage: boolean; modifiers?: string[] }
+export interface Menu {
+  categories: { code: string; name: Names }[];
+  items: MenuItem[];
+  modifiers: { id: string; name: Names; priceDelta: number }[];
+}
+
+export interface OrderLine {
+  id: string; menuItemId: string; name: string; quantity: number; unitPrice: number; total: number; course: number;
+  note: string; modifiers: { id: string; name: string }[]; state: LineState; voidReason: string | null;
+}
+export interface Order {
+  id: string; orderNumber: string; tableId: string; tableName: string; guests: number; waiterId: string | null; waiterName: string | null;
+  openedAt: string; note: string; billRequestedAt: string | null; orderStatus: string; status: TableStatus | "PAID" | "VOIDED";
+  total: number; vat: number; paid: number; due: number; receiptNo: string | null; lines: OrderLine[];
+  payments: { method: PayMethod; amount: number; reference: string | null }[];
+}
+
+/** An item picked on this phone and not yet saved to the check. */
+export interface Draft { id: string; itemId: string; qty: number; course: number; mods: string[]; note: string }
+
+================
+File: waiter/src/ui.ts
+================
+/* What each screen looks like. Pure functions of the store: state in, HTML out.
+   Layout follows the waiter design: a floor plan of tables, a waiting list,
+   a dish grid with add counters, and an order review with steppers. */
+
+import { helpButton } from "./support";
+import { installState } from "./install";
+import { isConfigured, sessionUser } from "./api";
+import { LANGS, money, nm, since, t } from "./i18n";
+import { areas, canEdit, draftTotal, draftsOf, isOpen, item, me, order, orders, sending, state, tableOf, visibleTables, waitingTables } from "./store";
+import type { Draft, FloorTable, LineState, MenuItem, Order, OrderLine, PayMethod, TableStatus } from "./types";
+
+export const esc = (s: string): string => s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c] as string);
+
+const P = {
+  back: "M15 5l-7 7 7 7", more: "M5 12h.01M12 12h.01M19 12h.01", people: "M16 19v-1a4 4 0 0 0-4-4H7a4 4 0 0 0-4 4v1M9.5 10a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7M21 19v-1a4 4 0 0 0-3-3.9M15.5 3.2a3.5 3.5 0 0 1 0 6.6",
+  person: "M12 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8M4 21a8 8 0 0 1 16 0",
+  clock: "M12 7v5l3 2M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18", search: "M21 21l-4.3-4.3M11 18a7 7 0 1 0 0-14 7 7 0 0 0 0 14", close: "M6 6l12 12M18 6L6 18",
+  send: "M4 12l16-8-6 16-3-7-7-1z", pause: "M9 5v14M15 5v14", bell: "M6 16V11a6 6 0 1 1 12 0v5l2 2H4l2-2zM10 21h4", check: "M5 12.5l4.5 4.5L19 7.5",
+  receipt: "M6 3h12v18l-3-2-3 2-3-2-3 2V3zM9 8h6M9 12h6", swap: "M7 7h13l-3-3M17 17H4l3 3", flame: "M12 3c1 4 5 5 5 10a5 5 0 0 1-10 0c0-2 1-3 2-4 0 2 1 3 2 3 0-3-1-5 1-9z",
+  plus: "M12 5v14M5 12h14", minus: "M5 12h14", note: "M5 4h14v12l-4 4H5V4zM9 9h6M9 13h4", wifi: "M3 9a14 14 0 0 1 18 0M6.5 12.5a9 9 0 0 1 11 0M10 16a4 4 0 0 1 4 0M12 19.5h.01",
+  table: "M3 8h18M5 8v11M19 8v11M3 8l2-3h14l2 3", out: "M10 4H5v16h5M15 8l4 4-4 4M19 12H9", trash: "M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13",
+  chev: "M9 6l6 6-6 6", tiles: "M4 4h6.5v6.5H4zM13.5 4H20v6.5h-6.5zM4 13.5h6.5V20H4zM13.5 13.5H20V20h-6.5z", leaf: "M5 19c0-8 5-14 15-14 0 10-6 15-14 15M5 19l7-7",
+  bag: "M5 8h14l-1 12H6zM9 8V6a3 3 0 0 1 6 0v2",
+};
+export const icon = (n: keyof typeof P, cls = ""): string =>
+  `<svg class="ic ${cls}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${P[n]}"/></svg>`;
+
+const STATUS: Record<TableStatus | "PAID" | "VOIDED", { label: string; cls: string }> = {
+  FREE: { label: "Free", cls: "free" }, SEATED: { label: "Seated", cls: "seated" }, IN_KITCHEN: { label: "In kitchen", cls: "kitchen" },
+  READY: { label: "Food ready", cls: "ready" }, SERVED: { label: "Served", cls: "served" }, BILL: { label: "Ready for bill", cls: "bill" },
+  PAID: { label: "Paid", cls: "free" }, VOIDED: { label: "Closed", cls: "free" },
+};
+const pill = (s: keyof typeof STATUS): string => `<span class="pill st-${STATUS[s].cls}">${esc(t(STATUS[s].label))}</span>`;
+const clock = (): string => new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+const initials = (name: string): string => name.split(/\s+/).map((w) => w[0] ?? "").join("").slice(0, 2).toUpperCase();
+
+/** "Table 3" for a table called 3; names like "T3" or "Window" stay as they are. */
+export const tableLabel = (name: string): string => (/^\d+$/.test(name.trim()) ? t("Table {n}", { n: name.trim() }) : name);
+
+/* ---------- illustrations ---------- */
+
+/** Category glyphs for the round category buttons (stroke icons, 24×24). */
+const CAT_ICON: Record<string, string> = {
+  ALL: `<path d="M4 4h6.5v6.5H4zM13.5 4H20v6.5h-6.5zM4 13.5h6.5V20H4zM13.5 13.5H20V20h-6.5z"/>`,
+  MAINS: `<path d="M3 11h18a9 9 0 0 1-18 0z"/><path d="M8 7.5c0-1.6 1-2 1-3.5M12 7.5c0-1.6 1-2 1-3.5M16 7.5c0-1.6 1-2 1-3.5"/>`,
+  FASTING: `<path d="M5 19c0-8 5-14 15-14 0 10-6 15-14 15"/><path d="M5 19l7-7"/>`,
+  BREAKFAST: `<path d="M3 18h18"/><path d="M4.5 18a7.5 7.5 0 0 1 15 0"/><path d="M9 6.5c0-1.2 1-1.5 1-2.5M14 6.5c0-1.2 1-1.5 1-2.5"/>`,
+  HOT_DRINKS: `<path d="M4 9h12v5a5 5 0 0 1-5 5H9a5 5 0 0 1-5-5z"/><path d="M16 10h1.5a2.5 2.5 0 0 1 0 5H16M8 3.5c0 1-1 1.3-1 2.5M12 3.5c0 1-1 1.3-1 2.5"/>`,
+  COLD_DRINKS: `<path d="M6 3h12l-1.5 8a4.5 4.5 0 0 1-9 0z"/><path d="M12 11v9M8 21h8"/>`,
+  BAR: `<path d="M10 2h4v4l2 3v12H8V9l2-3z"/><path d="M8 13h8"/>`,
+  SIDES: `<path d="M3 13a9 9 0 0 0 18 0z"/><path d="M2 13h20"/>`,
+  OTHER: `<path d="M5 20h14l-1-9a6 6 0 0 0-12 0z"/><path d="M12 2v3"/>`,
+};
+const catIcon = (code: string): string =>
+  `<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${CAT_ICON[code] ?? CAT_ICON.OTHER}</svg>`;
+
+/** A small deterministic number from a string, so a dish always gets the same garnish. */
+const hash = (s: string): number => [...s].reduce((h, c) => (h * 31 + c.charCodeAt(0)) >>> 0, 7);
+
+/** Plate drawings in the design's style: a dish seen from above, coloured by what kind of food it is. */
+function plate(it: MenuItem | undefined): string {
+  const code = it?.category ?? "OTHER", h = hash(it?.id ?? "x");
+  const stews = ["#a4432b", "#c0612f", "#8a3a22", "#d0893c", "#b5532c"];
+  const greens = ["#4e7c33", "#5d8c3f", "#6f9b4b", "#7aa64f"];
+  const s1 = stews[h % stews.length], s2 = stews[(h >>> 3) % stews.length], g = greens[(h >>> 5) % greens.length];
+  const svg = (inner: string): string => `<svg class="plate" viewBox="0 0 100 100" aria-hidden="true">${inner}</svg>`;
+  switch (code) {
+    case "HOT_DRINKS": return svg(`<circle cx="50" cy="50" r="42" fill="#efece4"/><circle cx="50" cy="50" r="26" fill="#f8f6f1" stroke="#e2ddd2" stroke-width="2"/><circle cx="50" cy="50" r="19" fill="${h % 2 ? "#6b3e1f" : "#b0622b"}"/><path d="M42 46c4-3 12-3 16 0" stroke="#e8c79a" stroke-width="2.4" fill="none" stroke-linecap="round"/><rect x="74" y="44" width="14" height="10" rx="5" fill="#f8f6f1" stroke="#e2ddd2" stroke-width="2"/>`);
+    case "COLD_DRINKS": return svg(`<circle cx="50" cy="50" r="42" fill="#e9efe4"/><circle cx="50" cy="50" r="24" fill="${["#f2b134", "#e8743b", "#7fbf4d", "#d94f5c"][h % 4]}"/><circle cx="50" cy="50" r="24" fill="none" stroke="#fff" stroke-width="3" opacity=".7"/><rect x="47" y="14" width="5" height="34" rx="2.5" fill="#fff" transform="rotate(18 50 30)"/><circle cx="42" cy="44" r="4" fill="#fff" opacity=".6"/>`);
+    case "BAR": return svg(`<circle cx="50" cy="50" r="42" fill="#ece8df"/><rect x="40" y="18" width="20" height="62" rx="8" fill="${["#3e6b2e", "#7a4a1d", "#2f4f6e"][h % 3]}"/><rect x="45" y="10" width="10" height="14" rx="3" fill="#c9a24a"/><rect x="40" y="44" width="20" height="16" fill="#f3e3b5"/>`);
+    case "BREAKFAST": return svg(`<circle cx="50" cy="50" r="42" fill="#3b3f3a"/><circle cx="50" cy="50" r="34" fill="#2f332e"/><circle cx="50" cy="52" r="24" fill="${["#c98f4e", "#d9a257", "#b9773d"][h % 3]}"/><path d="M32 52c6-6 12 4 18 0s12-6 18 0" stroke="#f3dda9" stroke-width="4" fill="none" stroke-linecap="round"/><circle cx="40" cy="42" r="4.5" fill="${s1}"/><circle cx="62" cy="58" r="3.5" fill="${g}"/>`);
+    case "SIDES": return svg(`<circle cx="50" cy="50" r="42" fill="#efece4"/><circle cx="50" cy="50" r="30" fill="#f6f4ee"/><circle cx="50" cy="50" r="20" fill="${["#f4efe2", "#d9c9a4", "#e9ddc3"][h % 3]}"/><circle cx="44" cy="46" r="3" fill="#cfc2a6"/><circle cx="56" cy="54" r="3" fill="#cfc2a6"/><circle cx="54" cy="42" r="2.5" fill="${g}"/>`);
+    case "FASTING": return svg(`<circle cx="50" cy="50" r="42" fill="#d9c9a4"/><circle cx="50" cy="50" r="36" fill="#e6d8b8"/><circle cx="36" cy="40" r="10" fill="#e0b83a"/><circle cx="62" cy="38" r="9" fill="${g}"/><circle cx="58" cy="62" r="10" fill="#c0612f"/><circle cx="36" cy="62" r="8" fill="#8a5a2b"/><circle cx="50" cy="50" r="6" fill="#d94f3c"/>`);
+    default: {
+      // injera with stews: the main stew moves around the plate, smaller portions beside it
+      const a = (h % 360) * Math.PI / 180, cx = 50 + Math.cos(a) * 6, cy = 50 + Math.sin(a) * 6;
+      const sides = [0, 1, 2].slice(0, 1 + (h % 3)).map((k) => {
+        const b = a + 2.1 + k * 1.3;
+        return `<circle cx="${(50 + Math.cos(b) * 22).toFixed(1)}" cy="${(50 + Math.sin(b) * 22).toFixed(1)}" r="${7 - k}" fill="${[s2, g, "#e0b83a"][k]}"/>`;
+      }).join("");
+      return svg(`<circle cx="50" cy="50" r="42" fill="#d9c9a4"/><circle cx="50" cy="50" r="36" fill="#e6d8b8"/><circle cx="50" cy="50" r="36" fill="none" stroke="#cdbb93" stroke-width="1.5" stroke-dasharray="1 4"/><ellipse cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" rx="16" ry="12" transform="rotate(${h % 90} ${cx.toFixed(1)} ${cy.toFixed(1)})" fill="${s1}"/>${sides}<circle cx="${(cx - 4).toFixed(1)}" cy="${(cy - 4).toFixed(1)}" r="3" fill="#f3dda9" opacity=".8"/>`);
+    }
+  }
+}
+
+/* ---------- sign-in ---------- */
+
+export const signInUi = { mode: "pin" as "pin" | "password", message: "", busy: false, first: "", };
+
+export function renderSignIn(): string {
+  const pin = signInUi.mode === "pin";
+  return `
+  <main class="signin">
+    <form class="signin-card" id="signIn" novalidate>
+      <div class="brand"><img class="brand-logo" src="/logo-light.png" alt="SEER"><img class="brand-logo dark-only" src="/logo-dark.png" alt="SEER"><span><strong>SEER</strong><small>${t("Waiter")}</small></span></div>
+      <h1>${t("Sign in")}</h1>
+      <label class="field"><span>${t(pin ? "Staff code" : "Username")}</span>
+        <input id="siFirst" value="${esc(signInUi.first)}" autocomplete="username" autocapitalize="${pin ? "characters" : "none"}" spellcheck="false" ${pin ? 'placeholder="W-101"' : ""}></label>
+      <label class="field"><span>${t(pin ? "PIN" : "Password")}</span>
+        <input id="siSecret" type="password" ${pin ? 'inputmode="numeric" pattern="[0-9]*" maxlength="6" autocomplete="one-time-code"' : 'autocomplete="current-password"'}></label>
+      <p class="err" role="alert">${esc(signInUi.message)}</p>
+      <button class="cta" type="submit" ${signInUi.busy ? "disabled" : ""}><span>${signInUi.busy ? t("Signing in…") : t("Sign in")}</span></button>
+      <button class="link" type="button" data-act="signin-mode">${t(pin ? "Use username and password" : "Use staff code and PIN")}</button>
+      ${pin ? `<p class="hint">${t("Your staff code is on your badge. Ask your manager for a PIN.")}</p>` : ""}
+      ${langSeg()}
+      ${installState() === "ready" ? `<button class="link" type="button" data-act="install">${t("Install on this phone")}</button>` : ""}
+    </form>
+  </main>`;
+}
+
+/** The sliding segmented control from the design. Thumb position comes from the number of options. */
+function slide(opts: { act: string; id: string; label: string; on: boolean; aria?: string }[], label: string, cls = ""): string {
+  const i = Math.max(0, opts.findIndex((o) => o.on));
+  return `<div class="slide ${cls}" role="group" aria-label="${esc(label)}" style="--n:${opts.length};--i:${i}"><i class="thumb"></i>${opts.map((o) =>
+    `<button type="button" data-act="${o.act}" data-id="${esc(o.id)}" aria-pressed="${o.on}" ${o.aria ? `aria-label="${esc(o.aria)}"` : ""}>${o.label}</button>`).join("")}</div>`;
+}
+const langSeg = (): string => slide(LANGS.map((l) => ({ act: "lang", id: l.code, label: l.label, on: state.lang === l.code })), t("Language"), "small");
+
+/* ---------- top bar + tab bar ---------- */
+
+function conn(): string {
+  if (state.pending) return `<span class="conn wait">${icon("wifi")} ${t("{n} waiting to send", { n: state.pending })}</span>`;
+  if (state.offline) return `<span class="conn off">${icon("wifi")} ${t("Offline")}</span>`;
+  return `<span class="conn ${state.live ? "live" : ""}" title="${state.live ? "live" : "polling"}"><i></i></span>`;
+}
+
+function topBar(title: string): string {
+  const u = sessionUser(), f = state.floor;
+  return `
+    <header class="top">
+      <button class="who" data-act="profile" aria-label="${esc(u?.name ?? "")}">
+        <span class="avatar">${esc(u?.initials || initials(u?.name ?? "?"))}</span>
+        <span class="who-text"><strong>${esc(title)}</strong><small>${esc(f?.branch.name ?? "")} · ${clock()}</small></span>
+      </button>
+      ${conn()}
+      ${helpButton(t, "icon-btn")}
+    </header>`;
+}
+
+function tabBar(): string {
+  const w = waitingTables().filter((x) => x.status === "READY" || x.status === "BILL").length;
+  const tab = (id: string, label: string, glyph: string, on: boolean, badge = 0): string =>
+    `<button class="tab ${on ? "on" : ""}" data-act="${id === "new" ? "new-order" : "view"}" data-id="${id}" aria-pressed="${on}">
+      <span class="glyph">${glyph}${badge ? `<b class="tbadge">${badge}</b>` : ""}</span>${t(label)}</button>`;
+  return `<nav class="tabbar" aria-label="${t("Screens")}">
+    ${tab("new", "New order", icon("plus"), state.view === "tables" && state.picking)}
+    ${tab("tables", "Tables", icon("tiles"), state.view === "tables" && !state.picking)}
+    ${tab("waiting", "Waiting list", icon("clock"), state.view === "waiting", w)}
+  </nav>`;
+}
+
+/* ---------- floor: tables ---------- */
+
+/** Seats around a table, laid out from its seat count like the design's floor plan. */
+function seatsOf(n: number): { t: number; b: number; l: number; r: number; w: number } {
+  if (n <= 2) return { t: 0, b: 0, l: 1, r: 1, w: 46 };
+  if (n <= 4) return { t: 2, b: 2, l: 0, r: 0, w: 62 };
+  if (n <= 6) return { t: 3, b: 3, l: 0, r: 0, w: 92 };
+  const side = Math.ceil(n / 2);
+  return { t: side, b: n - side, l: 0, r: 0, w: Math.min(150, 26 * side + 10) };
+}
+const seatRow = (n: number, cls: string): string => (n ? `<span class="${cls}">${"<i></i>".repeat(n)}</span>` : "");
+
+function tableTile(tb: FloorTable): string {
+  const o = tb.order, m = me(), mine = !!o && o.waiterId === m?.id;
+  const s = seatsOf(tb.seats), picked = state.picked === tb.id;
+  const sub = !o ? t("{n} seats", { n: tb.seats }) : mine ? t("Me") : esc(o.waiterName ?? "—");
+  const flag = tb.status === "READY" && o?.ready ? `<b class="tflag">${icon("bell")}${o.ready}</b>` : "";
+  return `<button class="tbl st-${STATUS[tb.status].cls} ${mine ? "mine" : ""} ${picked ? "sel" : ""}" data-act="table" data-id="${tb.id}"
+      aria-label="${esc(tb.name)}, ${esc(t(STATUS[tb.status].label))}${o ? `, ${o.guests} ${esc(t("Guests").toLowerCase())}` : ""}" aria-pressed="${picked}">
+    ${seatRow(s.t, "s-top")}
+    <span class="mid">${seatRow(s.l, "s-side")}<span class="slab" style="width:${s.w}px">${esc(tb.name)}${flag}</span>${seatRow(s.r, "s-side")}</span>
+    ${seatRow(s.b, "s-bot")}
+    <span class="tcap"><span class="pill st-${STATUS[tb.status].cls}">${esc(t(STATUS[tb.status].label))}</span><small>${sub}</small></span>
+  </button>`;
+}
+
+function scopeSeg(): string {
+  const m = me(), all = state.floor?.tables ?? [];
+  const mine = all.filter((x) => x.order?.waiterId === m?.id).length;
+  return slide([
+    { act: "filter", id: "all", label: t("All tables"), on: state.filter === "all" },
+    { act: "filter", id: "mine", label: `${t("My tables")} <b>${mine}</b>`, on: state.filter === "mine" },
+  ], t("Which tables"));
+}
+
+function areaChips(): string {
+  const list = areas();
+  if (list.length < 2) return "";
+  return `<div class="chips scroll" data-scroll="areas">${["", ...list].map((a) =>
+    `<button class="chip" data-act="area" data-id="${esc(a)}" aria-pressed="${state.area === a}">${esc(a || t("All"))}</button>`).join("")}</div>`;
+}
+
+function emptyFloor(): string | null {
+  const f = state.floor, m = me();
+  if (state.floorError === "no-access") return `<main class="empty"><h2>${t("This account can't take tables.")}</h2><button class="btn" data-act="sign-out">${t("Sign out")}</button></main>`;
+  if (!f) return `<main class="empty">${state.offline || state.floorError
+    ? `<h2>${t("Cannot reach the server. It may be waking up — try again in a minute.")}</h2><button class="cta" data-act="reload"><span>${t("Try again")}</span></button>`
+    : `<div class="spinner"></div><p>${t("Loading the floor…")}</p>`}</main>`;
+  if (!f.tables.length) return `<main class="empty"><span class="big-ic">${icon("table")}</span><h2>${t("No tables here yet")}</h2>
+      ${m?.canSetup ? `<button class="cta" data-act="setup"><span>${t("Set up tables")}</span></button>` : `<p>${t("Ask your manager to set up the tables for this branch.")}</p>`}</main>`;
+  return null;
+}
+
+function renderTables(): string {
+  const empty = emptyFloor();
+  if (empty) return `${topBar(t("Tables"))}${empty}${tabBar()}`;
+  const shown = visibleTables();
+  const pickedTb = state.picked ? tableOf(state.picked) : undefined;
+  const lead = state.picking ? t("Tap a free table to start a new order.") : state.filter === "mine" && !shown.length ? t("You have no tables yet. Tap a free one to open it.") : "";
+  const body = shown.length ? `<div class="plan">${shown.map(tableTile).join("")}</div>`
+    : `<div class="empty"><h2>${t("No tables in this view.")}</h2><button class="btn" data-act="filter" data-id="all">${t("All tables")}</button></div>`;
+  return `${topBar(t("Tables"))}
+    ${state.offline ? `<p class="banner">${t("Offline — showing the last known floor")}</p>` : ""}
+    <div class="tools">${scopeSeg()}${areaChips()}</div>
+    <main class="floor" data-scroll="floor">${lead ? `<p class="lead">${lead}</p>` : ""}${body}</main>
+    <footer class="dock">
+      <button class="ghost ${pickedTb ? "ready" : ""}" data-act="open-picked" ${pickedTb ? "" : "disabled"}>${pickedTb ? t("Open {table}", { table: tableLabel(pickedTb.name) }) : t("Select a free table")}</button>
+      ${tabBar()}
+    </footer>`;
+}
+
+/* ---------- floor: waiting list ---------- */
+
+const WAIT_GROUPS: { status: TableStatus; title: string }[] = [
+  { status: "READY", title: "Food ready" }, { status: "BILL", title: "Asked for the bill" }, { status: "IN_KITCHEN", title: "In kitchen" },
+  { status: "SEATED", title: "Seated" }, { status: "SERVED", title: "Served" },
+];
+
+function waitCard(tb: FloorTable, now: number): string {
+  const o = tb.order!, m = me(), mine = o.waiterId === m?.id;
+  const extra = tb.status === "READY" && o.ready ? `<span class="tflag-line">${icon("bell")} ${t("{n} ready", { n: o.ready })}</span>`
+    : o.held ? `<span class="tflag-line quiet">${icon("pause")} ${t("{n} held", { n: o.held })}</span>` : "";
+  return `
+    <article class="wcard st-${STATUS[tb.status].cls} ${mine ? "mine" : ""}">
+      <button class="wmain" data-act="table" data-id="${tb.id}">
+        <span class="wname">${esc(tableLabel(tb.name))}</span>
+        <span class="wmeta">${icon("person")} ${o.guests} <span class="dot">·</span> ${icon("clock")} ${since(o.openedAt, now)} <span class="dot">·</span> ${mine ? `<b class="me">${t("Me")}</b>` : esc(o.waiterName ?? "—")}</span>
+        ${extra}
+        <span class="wtotal">${money(o.due < o.total ? o.due : o.total)}${o.due < o.total ? ` <small>${t("Due").toLowerCase()}</small>` : ""}</span>
+      </button>
+      ${mine || m?.canManage ? `<button class="tmore" data-act="table-menu" data-id="${tb.id}" aria-label="${t("More")} ${esc(tb.name)}">${icon("more")}</button>` : ""}
+    </article>`;
+}
+
+function renderWaiting(): string {
+  const empty = emptyFloor();
+  if (empty) return `${topBar(t("Waiting list"))}${empty}${tabBar()}`;
+  const list = waitingTables(), now = Date.now();
+  const body = list.length ? WAIT_GROUPS.map((g) => {
+    const rows = list.filter((x) => x.status === g.status);
+    return rows.length ? `<section class="wgroup g-${STATUS[g.status].cls}"><h3>${pill(g.status)}<span>${rows.length}</span></h3>${rows.map((x) => waitCard(x, now)).join("")}</section>` : "";
+  }).join("") : `<div class="empty"><span class="big-ic">${icon("clock")}</span><h2>${t("Nothing is waiting")}</h2><p>${t("Open tables show here, with food that is ready and bills on top.")}</p></div>`;
+  return `${topBar(t("Waiting list"))}
+    ${state.offline ? `<p class="banner">${t("Offline — showing the last known floor")}</p>` : ""}
+    <div class="tools">${scopeSeg()}</div>
+    <main class="floor" data-scroll="waiting">${body}</main>
+    <footer class="dock">${tabBar()}</footer>`;
+}
+
+export function renderFloor(): string {
+  return state.view === "waiting" ? renderWaiting() : renderTables();
+}
+
+/* ---------- one table's check ---------- */
+
+const modsText = (l: OrderLine): string => [...l.modifiers.map((x) => x.name).filter(Boolean), l.note].filter(Boolean).join(" · ");
+function draftText(d: Draft): string {
+  const mods = d.mods.map((id) => state.menu?.modifiers.find((x) => x.id === id)).filter(Boolean).map((x) => nm(x!.name));
+  return [...mods, d.note].filter(Boolean).join(" · ");
+}
+const qty = (n: number): string => (Number.isInteger(n) ? String(n) : n.toFixed(1));
+
+function lineRow(l: OrderLine, editable: boolean): string {
+  const sub = l.state === "VOIDED" ? l.voidReason ?? "" : modsText(l);
+  return `<li class="line ${l.state === "VOIDED" ? "void" : ""}">
+    <span class="q">${qty(l.quantity)}×</span>
+    <span class="ln"><strong>${esc(l.name)}</strong>${sub ? `<small>${esc(sub)}</small>` : ""}</span>
+    <span class="lp">${money(l.total)}</span>
+    ${editable && l.state !== "VOIDED" && l.state !== "SERVED" ? `<button class="icon-btn" data-act="line-remove" data-id="${l.id}" aria-label="${t("Remove")} ${esc(l.name)}">${icon(l.state === "HELD" ? "trash" : "close")}</button>` : `<span class="icon-gap"></span>`}
+  </li>`;
+}
+
+/** A new item as a card: plate, name, price, note link and the +/– stepper. */
+function draftCard(d: Draft, busy = false): string {
+  const it = item(d.itemId);
+  const sub = draftText(d);
+  const name = esc(it ? nm(it.name) : d.itemId);
+  return `<li class="dcard ${busy ? "busy" : ""}">
+    ${plate(it)}
+    <span class="dinfo">
+      <strong>${name}</strong>
+      <span class="dprice">${money(draftTotal(d))}</span>
+      <span class="dfoot">
+        ${busy ? `<small>${t("Sending…")}</small>` : `<button class="note-link" data-act="draft-edit" data-id="${d.id}">${sub ? esc(sub) : t("Add note")}</button>`}
+        ${busy ? `<b class="dq">${d.qty}×</b>` : `<span class="stepper"><button data-act="draft-minus" data-id="${d.id}" aria-label="${t("Remove one {item}", { item: name })}">${icon("minus")}</button><b>${d.qty}</b><button data-act="draft-plus" data-id="${d.id}" aria-label="${t("Add one {item}", { item: name })}">${icon("plus")}</button></span>`}
+      </span>
+      <small class="dcourse">${t("Course {n}", { n: d.course })}</small>
+    </span>
+  </li>`;
+}
+
+function group(title: string, cls: string, rows: string, action = ""): string {
+  return rows ? `<section class="grp ${cls}"><h3><span>${title}</span>${action}</h3><ul>${rows}</ul></section>` : "";
+}
+
+function renderCheck(o: Order, editable: boolean): string {
+  const dr = draftsOf(o.id), sn = sending[o.id] ?? [];
+  const by = (s: LineState[]): OrderLine[] => o.lines.filter((l) => s.includes(l.state));
+  const held = by(["HELD"]);
+  const courses = [...new Set(held.map((l) => l.course))].sort();
+  const heldAction = !editable || !held.length ? "" : courses.length > 1
+    ? courses.map((c) => `<button class="mini" data-act="fire" data-id="${c}">${icon("flame")} ${t("Send course {n}", { n: c })}</button>`).join("")
+    : `<button class="mini" data-act="fire" data-id="all">${icon("flame")} ${t("Send all held")}</button>`;
+  const heldRows = courses.map((c) => (courses.length > 1 ? `<li class="sub">${t("Course {n}", { n: c })}</li>` : "") + held.filter((l) => l.course === c).map((l) => lineRow(l, editable)).join("")).join("");
+  const ready = by(["READY"]);
+  const fresh = dr.length || sn.length
+    ? `<section class="fresh"><h3>${t("New — not sent yet")}</h3><ul class="dlist">${dr.map((d) => draftCard(d)).join("")}${sn.map((d) => draftCard(d, true)).join("")}</ul></section>` : "";
+  const body = fresh +
+    group(t("Ready to serve"), "g-ready", ready.map((l) => lineRow(l, editable)).join(""),
+      editable && ready.length ? `<button class="mini good" data-act="served">${icon("check")} ${t("Mark served")}</button>` : "") +
+    group(t("Held"), "g-held", heldRows, heldAction) +
+    group(t("In kitchen"), "g-kitchen", by(["SENT", "PREPARING"]).map((l) => lineRow(l, editable)).join("")) +
+    group(t("Served"), "g-served", by(["SERVED"]).map((l) => lineRow(l, editable)).join("")) +
+    group(t("Voided"), "g-void", by(["VOIDED"]).map((l) => lineRow(l, false)).join(""));
+  if (!body) return `<div class="empty"><span class="big-ic">${icon("receipt")}</span><h2>${t("Nothing on this check yet")}</h2><p>${t("Pick dishes from the menu.")}</p>
+    ${editable ? `<button class="btn" data-act="tab" data-id="menu">${t("Menu")}</button>` : ""}</div>`;
+  const newTotal = dr.concat(sn).reduce((s, d) => s + draftTotal(d), 0);
+  return `${o.note ? `<p class="note">${icon("note")} ${esc(o.note)}</p>` : ""}${body}
+    <dl class="totals">
+      ${o.vat ? `<div><dt>${t("VAT included")}</dt><dd>${money(o.vat)}</dd></div>` : ""}
+      ${o.paid ? `<div><dt>${t("Paid so far")}</dt><dd>${money(o.paid)}</dd></div>` : ""}
+      <div class="dashed"></div>
+      <div class="grand"><dt>${o.paid ? t("Due") : t("Total")}</dt><dd>${money((o.paid ? o.due : o.total) + newTotal)}</dd></div>
+    </dl>`;
+}
+
+function renderMenu(o: Order): string {
+  const m = state.menu;
+  if (!m) return `<div class="empty"><div class="spinner"></div><p>${t("Loading…")}</p></div>`;
+  const q = state.menuSearch.trim().toLowerCase();
+  const picked = new Map<string, number>();
+  for (const d of draftsOf(o.id)) picked.set(d.itemId, (picked.get(d.itemId) ?? 0) + d.qty);
+  const items = m.items.filter((i) => (q ? Object.values(i.name).some((n) => n.toLowerCase().includes(q)) : state.category === "ALL" || i.category === state.category) && (!state.fastingOnly || i.fasting));
+  const cats = [{ code: "ALL", label: t("All") }, ...m.categories.map((c) => ({ code: c.code, label: nm(c.name) }))];
+  return `
+    <div class="menu-tools">
+      <label class="search">${icon("search")}<input id="menuSearch" type="search" placeholder="${t("Search the menu")}" aria-label="${t("Search the menu")}" value="${esc(state.menuSearch)}" autocomplete="off"></label>
+      <div class="cats" data-scroll="cats" role="group" aria-label="${t("Menu")}">
+        ${cats.map((c) => `<button class="cat" data-act="cat" data-id="${c.code}" aria-pressed="${state.category === c.code && !q}"><span class="disc">${catIcon(c.code)}</span><span class="clabel">${esc(c.label)}</span></button>`).join("")}
+      </div>
+      <div class="course"><span>${t("New items go to course")}</span>
+        ${slide([1, 2, 3].map((c) => ({ act: "course", id: String(c), label: String(c), on: state.course === c, aria: t("Course {n}", { n: c }) })), t("Course"), "small")}
+        <button class="chip leaf" data-act="fasting" aria-pressed="${state.fastingOnly}">${icon("leaf")} ${t("Fasting")}</button></div>
+    </div>
+    <div class="items" data-scroll="items">
+      ${items.length ? items.map((i) => {
+        const n = picked.get(i.id) ?? 0;
+        return `<button class="item ${n ? "on" : ""}" data-act="pick" data-id="${i.id}" aria-label="${esc(nm(i.name))}, ${money(i.price)}${n ? `, ${t("{n} in order", { n })}` : ""}">
+          ${plate(i)}
+          <span class="iname">${esc(nm(i.name))}${i.fasting ? ` <i class="leaf-dot" title="${t("Fasting")}"></i>` : ""}</span>
+          <span class="iprice">${money(i.price)}</span>
+          <span class="add ${n ? "has" : ""}"><span class="plus">${icon("plus")}</span>${n}</span></button>`;
+      }).join("") : `<p class="none">${t("No dishes match.")}</p>`}
+    </div>`;
+}
+
+export function renderOrder(): string {
+  const o = order();
+  if (!o) return `<header class="top order-top"><button class="icon-btn" data-act="back" aria-label="${t("Back to tables")}">${icon("back")}</button></header><main class="empty"><div class="spinner"></div></main>`;
+  const open = isOpen(o), editable = open && canEdit(o);
+  const dr = draftsOf(o.id);
+  const count = o.lines.filter((l) => l.state !== "VOIDED").length + dr.length + (sending[o.id]?.length ?? 0);
+  const tab = editable ? state.tab : "check";
+  const newTotal = dr.reduce((s, d) => s + draftTotal(d), 0), newCount = dr.reduce((s, d) => s + d.qty, 0);
+  let bar = "";
+  if (editable && dr.length) {
+    bar = tab === "menu"
+      ? `<footer class="bar"><button class="cart" data-act="tab" data-id="check" aria-label="${t("Review order")}"><b>${newCount}</b>${icon("bag")}</button>
+          <button class="cta grow" data-act="send" aria-label="${t("Send to kitchen")}"><span>${icon("send")} ${t("Send")}</span><span>${money(newTotal)}</span></button></footer>`
+      : `<footer class="bar"><button class="btn round" data-act="hold">${icon("pause")} ${t("Hold")}</button>
+          <button class="cta grow" data-act="send" aria-label="${t("Send to kitchen")}"><span>${icon("send")} ${t("Send")}</span><span>${money(newTotal)}</span></button></footer>`;
+  } else if (open && tab === "check" && count) {
+    const payBtn = `<button class="cta grow" data-act="pay"><span>${icon("receipt")} ${t("Take payment")}</span><span>${money(o.due)}</span></button>`;
+    bar = o.billRequestedAt
+      ? `<footer class="bar">${payBtn}</footer>`
+      : editable ? `<footer class="bar"><button class="btn round" data-act="pay" aria-label="${t("Take payment")}">${icon("receipt")}</button><button class="cta grow" data-act="bill"><span>${icon("bell")} ${t("Request bill")}</span><span>${money(o.due)}</span></button></footer>`
+      : me()?.canCash ? `<footer class="bar">${payBtn}</footer>` : "";
+  }
+  return `
+    <header class="top order-top">
+      <button class="icon-btn" data-act="back" aria-label="${t("Back to tables")}">${icon("back")}</button>
+      <span class="otitle">${t("Order")}</span>
+      <span class="ono">#${esc(o.orderNumber)}</span>
+      ${editable ? `<button class="icon-btn" data-act="order-menu" aria-label="${t("More")}">${icon("more")}</button>` : `<span class="icon-gap wide"></span>`}
+    </header>
+    <div class="ochips">
+      <button class="ink-chip" ${editable ? `data-act="order-menu"` : "disabled"}>${esc(tableLabel(o.tableName))} ${icon("chev")}</button>
+      <button class="ink-chip" ${editable ? `data-act="om-guests"` : "disabled"} aria-label="${t("Guests")}: ${o.guests}">${icon("person")} ${o.guests}</button>
+      ${pill(o.status)}
+      <small class="owho">${icon("clock")} ${since(o.openedAt)} · ${o.waiterId === me()?.id ? t("Me") : esc(o.waiterName ?? "")}</small>
+    </div>
+    ${state.pending && state.offline ? `<p class="banner sync">${conn()}</p>` : ""}
+    ${!open ? `<p class="banner">${t("This check is closed.")}</p>` : !editable ? `<p class="banner info">${t("This table belongs to {name}. You can look, but only they or a manager can change it.", { name: o.waiterName ?? "—" })}</p>` : ""}
+    ${editable ? `<div class="tools tight">${slide([
+      { act: "tab", id: "menu", label: t("Menu"), on: tab === "menu" },
+      { act: "tab", id: "check", label: `${t("Check")}${count ? ` <b>${count}</b>` : ""}`, on: tab === "check" },
+    ], t("Order"))}</div>` : ""}
+    <main class="order ${tab}" data-scroll="order-${tab}">${tab === "menu" ? renderMenu(o) : renderCheck(o, editable)}</main>
+    ${bar}`;
+}
+
+/* ---------- sheets ---------- */
+
+const sheet = (title: string, body: string, cls = ""): string => `
+  <div class="backdrop" data-act="sheet-close"></div>
+  <section class="sheet ${cls}" role="dialog" aria-modal="true" aria-label="${esc(title)}">
+    <header><h2>${esc(title)}</h2><button class="icon-btn" data-act="sheet-close" aria-label="${t("Cancel")}">${icon("close")}</button></header>
+    ${body}
+  </section>`;
+
+const VOID_REASONS = ["Guest changed their mind", "Entered by mistake", "Kitchen is out of it", "Took too long"];
+const METHODS: { id: PayMethod; label: string }[] = [{ id: "TELEBIRR", label: "Telebirr" }, { id: "CBE_BIRR", label: "CBE Birr" }, { id: "CASH", label: "Cash" }];
+
+export function renderSheet(): string {
+  const s = state.sheet;
+  if (!s) return "";
+  const o = order();
+  switch (s.kind) {
+    case "guests": {
+      const tb = tableOf(s.tableId);
+      return sheet(s.orderId ? t("Change guests") : t("Open {table}", { table: tableLabel(tb?.name ?? "") }), `
+        <p class="q-label">${t("How many guests?")}</p>
+        <div class="num-grid">${[1, 2, 3, 4, 5, 6, 7, 8].map((n) => `<button class="num ${s.guests === n ? "on" : ""}" data-act="guests-set" data-id="${n}">${n}</button>`).join("")}</div>
+        <div class="stepper-row"><span>${t("Guests")}</span><span class="step big"><button data-act="guests-step" data-id="-1" aria-label="−">${icon("minus")}</button><b>${s.guests}</b><button data-act="guests-step" data-id="1" aria-label="+">${icon("plus")}</button></span></div>
+        <button class="btn primary big" data-act="guests-ok">${s.orderId ? t("Save") : t("Open table")}</button>`);
+    }
+    case "item": {
+      const d = draftsOf(state.orderId).find((x) => x.id === s.draftId);
+      const it = d && item(d.itemId);
+      if (!d || !it) return "";
+      const mods = (state.menu?.modifiers ?? []).filter((m) => !it.modifiers || it.modifiers.includes(m.id));
+      return sheet(nm(it.name), `
+        <div class="stepper-row"><span>${t("Quantity")}</span><span class="step big"><button data-act="draft-minus" data-id="${d.id}" aria-label="−">${icon("minus")}</button><b>${d.qty}</b><button data-act="draft-plus" data-id="${d.id}" aria-label="+">${icon("plus")}</button></span></div>
+        <div class="seg wide">${[1, 2, 3].map((c) => `<button data-act="draft-course" data-id="${c}" aria-pressed="${d.course === c}">${t("Course {n}", { n: c })}</button>`).join("")}</div>
+        ${mods.length ? `<p class="q-label">${t("Options")}</p><div class="chips wrap">${mods.map((m) => `<button class="chip" data-act="draft-mod" data-id="${m.id}" aria-pressed="${d.mods.includes(m.id)}">${esc(nm(m.name))}${m.priceDelta ? ` +${m.priceDelta}` : ""}</button>`).join("")}</div>` : ""}
+        <label class="field"><span>${t("Note for the kitchen")}</span><input id="draftNote" value="${esc(d.note)}" placeholder="${t("e.g. no salt, well done")}" maxlength="120" autocomplete="off"></label>
+        <div class="row"><button class="btn danger" data-act="draft-remove" data-id="${d.id}">${icon("trash")} ${t("Remove")}</button><button class="btn primary grow" data-act="draft-done">${t("Done")}</button></div>`);
+    }
+    case "send": {
+      const cs = [...new Set(draftsOf(state.orderId).map((d) => d.course))].sort();
+      return sheet(t("Send to kitchen"), `
+        <button class="opt primary" data-act="send-all">${icon("send")} ${t("Send everything now")}</button>
+        <button class="opt" data-act="send-first" data-id="${cs[0]}">${icon("flame")} ${t("Send course {n} now, hold the rest", { n: cs[0] })}</button>
+        <button class="opt" data-act="hold">${icon("pause")} ${t("Hold everything")}</button>
+        <p class="hint">${t("Held items stay on the check and go to the kitchen when you send them.")}</p>`);
+    }
+    case "void": {
+      const l = o?.lines.find((x) => x.id === s.lineId);
+      if (!l) return "";
+      return sheet(t("Void {item}?", { item: l.name }), `
+        <p class="hint">${t("The kitchen already has this item. Say why it is being voided — your manager sees this.")}</p>
+        <div class="opts">${VOID_REASONS.map((r) => `<button class="opt ${s.reason === r ? "on" : ""}" data-act="void-reason" data-id="${esc(r)}">${t(r)}</button>`).join("")}</div>
+        <label class="field"><span>${t("Other reason")}</span><input id="voidOther" value="${esc(s.other)}" maxlength="120" autocomplete="off"></label>
+        <button class="btn danger big" data-act="void-ok">${t("Void item")}</button>`);
+    }
+    case "transfer": {
+      const cur = orders_waiter(s.orderId);
+      const list = (state.floor?.waiters ?? []).filter((w) => w.id !== cur);
+      return sheet(t("Who takes this table?"), `<div class="opts">${list.map((w) => `<button class="opt" data-act="transfer-to" data-id="${w.id}"><span class="avatar sm">${esc(initials(w.name))}</span> ${esc(w.name)}${w.id === me()?.id ? ` (${t("Me")})` : ""}</button>`).join("")}</div>`);
+    }
+    case "move": {
+      const free = (state.floor?.tables ?? []).filter((x) => x.status === "FREE");
+      return sheet(t("Which table?"), free.length ? `<div class="num-grid">${free.map((x) => `<button class="num" data-act="move-to" data-id="${x.id}">${esc(x.name)}</button>`).join("")}</div>` : `<p class="hint">${t("No free tables.")}</p>`);
+    }
+    case "note":
+      return sheet(t("Note for this table"), `
+        <label class="field"><span class="sr">${t("Note for this table")}</span><input id="tableNote" value="${esc(o?.note ?? "")}" placeholder="${t("e.g. birthday, allergy, in a hurry")}" maxlength="200" autocomplete="off"></label>
+        <button class="btn primary big" data-act="note-ok">${t("Save")}</button>`);
+    case "pay": {
+      const po = orders_get(s.orderId);
+      if (!po) return "";
+      const cash = !!me()?.canCash;
+      return sheet(t("Payment for {table}", { table: tableLabel(po.tableName) }), `
+        <p class="due"><span>${t("Due")}</span><strong>${money(po.due)}</strong></p>
+        <div class="seg wide">${METHODS.filter((m) => cash || m.id !== "CASH").map((m) => `<button data-act="pay-method" data-id="${m.id}" aria-pressed="${s.method === m.id}">${t(m.label)}</button>`).join("")}</div>
+        <label class="field"><span>${t("Amount")}</span><input id="payAmount" inputmode="decimal" value="${esc(s.amount)}" autocomplete="off"></label>
+        ${s.method !== "CASH" ? `<label class="field"><span>${t("Transaction ID")}</span><input id="payRef" value="${esc(s.reference)}" autocapitalize="characters" autocomplete="off" spellcheck="false"></label>` : ""}
+        <p class="err" role="alert">${esc(s.error)}</p>
+        <button class="btn primary big" data-act="pay-ok">${t("Confirm payment")}</button>
+        ${cash ? "" : `<p class="hint">${t("Cash is paid at the cashier. Request the bill and the cashier takes it from there.")}</p>`}`);
+    }
+    case "table": {
+      const tb = tableOf(s.tableId);
+      if (!tb?.order) return "";
+      return sheet(tableLabel(tb.name), `<div class="opts">
+        ${tb.status !== "BILL" ? `<button class="opt" data-act="tm-bill" data-id="${tb.id}">${icon("bell")} ${t("Request bill")}</button>` : ""}
+        <button class="opt" data-act="tm-transfer" data-id="${tb.id}">${icon("swap")} ${t("Transfer to another waiter")}</button>
+        <button class="opt" data-act="tm-move" data-id="${tb.id}">${icon("table")} ${t("Move to another table")}</button></div>`);
+    }
+    case "orderMenu":
+      return sheet(tableLabel(o?.tableName ?? ""), `<div class="opts">
+        ${o?.billRequestedAt ? `<button class="opt" data-act="bill-off">${icon("bell")} ${t("Not ready for bill")}</button>` : ""}
+        <button class="opt" data-act="om-guests">${icon("people")} ${t("Change guests")}</button>
+        <button class="opt" data-act="om-note">${icon("note")} ${t("Note for this table")}</button>
+        <button class="opt" data-act="om-transfer">${icon("swap")} ${t("Transfer to another waiter")}</button>
+        <button class="opt" data-act="om-move">${icon("table")} ${t("Move to another table")}</button>
+        ${o && !o.lines.some((l) => l.state !== "VOIDED") && !o.paid ? `<button class="opt danger" data-act="om-close">${icon("close")} ${t("Close table (nothing ordered)")}</button>` : ""}</div>`);
+    case "profile": {
+      const u = sessionUser();
+      return sheet(u?.name ?? "", `
+        <div class="stepper-row"><span>${t("Language")}</span><div class="seg">${LANGS.map((l) => `<button data-act="lang" data-id="${l.code}" aria-pressed="${state.lang === l.code}">${l.label}</button>`).join("")}</div></div>
+        <div class="stepper-row"><span>${t("Dark mode")}</span><button class="switch" data-act="dark" role="switch" aria-checked="${state.dark}"><i></i></button></div>
+        ${state.branches.length > 1 ? `<label class="field"><span>${t("Branch")}</span><select id="branchSel">${state.branches.map((b) => `<option value="${b.id}" ${b.id === u?.branchId ? "selected" : ""}>${esc(b.name)}</option>`).join("")}</select></label>` : ""}
+        <div class="opts">${installState() === "ready" ? `<button class="opt" data-act="install">${icon("plus")} ${t("Install on this phone")}</button>` : ""}
+        ${installState() === "ios" ? `<p class="hint">${t("To install on iPhone: tap Share in Safari, then Add to Home Screen.")}</p>` : ""}
+        ${me()?.canSetup ? `<button class="opt" data-act="setup">${icon("table")} ${t("Manage tables")}</button>` : ""}
+        <button class="opt danger" data-act="sign-out">${icon("out")} ${t("Sign out")}</button></div>`);
+    }
+    case "setup": {
+      const tables = state.floor?.tables ?? [];
+      if (!tables.length) return sheet(t("Set up tables"), `
+        <label class="field"><span>${t("How many tables does this branch have?")}</span><input id="setupCount" inputmode="numeric" value="${esc(s.count)}" autocomplete="off"></label>
+        <p class="hint">${t("They are named T1, T2, … You can rename or remove them later.")}</p>
+        <p class="err" role="alert">${esc(s.error)}</p>
+        <button class="btn primary big" data-act="setup-create" ${s.busy ? "disabled" : ""}>${t("Create tables")}</button>`);
+      return sheet(t("Manage tables"), `
+        <ul class="tlist">${tables.map((x) => `<li><strong>${esc(x.name)}</strong><span>${pill(x.status)}</span>
+          <button class="icon-btn" data-act="setup-rename" data-id="${x.id}" aria-label="${t("Rename")} ${esc(x.name)}">${icon("note")}</button>
+          <button class="icon-btn" data-act="setup-remove" data-id="${x.id}" ${x.status === "FREE" ? "" : "disabled"} aria-label="${t("Remove table")} ${esc(x.name)}">${icon("trash")}</button></li>`).join("")}</ul>
+        <div class="row"><label class="field grow"><span>${t("Add a table")}</span><input id="setupName" value="${esc(s.name)}" placeholder="${t("Table name")}" maxlength="20" autocomplete="off"></label>
+          <button class="btn primary" data-act="setup-add" ${s.busy ? "disabled" : ""}>${t("Add")}</button></div>
+        <p class="err" role="alert">${esc(s.error)}</p>`, "tall");
+    }
+  }
+}
+
+const orders_get = (id: string): Order | undefined => orders[id];
+const orders_waiter = (id: string): string | null => orders[id]?.waiterId ?? state.floor?.tables.find((x) => x.order?.id === id)?.order?.waiterId ?? null;
+
+export function renderApp(): string {
+  if (!isConfigured) return `<main class="empty"><h2>${t("This app needs the backend address.")}</h2><p><code>VITE_API_URL</code></p></main>`;
+  if (!sessionUser()) return renderSignIn();
+  return `<div class="screen">${state.orderId ? renderOrder() : renderFloor()}</div>${renderSheet()}
+    ${state.toast ? `<div class="toast ${state.toast.bad ? "bad" : ""}" role="status">${esc(state.toast.text)}</div>` : ""}`;
+}
+
+================
+File: waiter/src/vite-env.d.ts
+================
+/// <reference types="vite/client" />
+
+/* Build-time settings (Vite reads them from .env files). */
+interface ImportMetaEnv {
+  /** SEER backend, e.g. https://seer-api.onrender.com */
+  readonly VITE_API_URL?: string;
+  /** Live-update address, if it is not the backend's own /ws */
+  readonly VITE_WS_URL?: string;
+}
+interface ImportMeta {
+  readonly env: ImportMetaEnv;
+}
+declare module "*.css";
+
+================
+File: waiter/src/wake.ts
+================
+/* SEER · waking a sleeping server (shared; the same file sits in every app).
+
+   The backend runs on a host that sleeps when nobody has used it for a while,
+   and the first request afterwards can take up to a minute. Instead of showing
+   "Cannot reach the server" and making people try again by hand:
+     - warm() pings the server as soon as the page opens, so it is usually
+       awake by the time someone has typed their password;
+     - wakeFetch() is fetch() that keeps trying for a while when the server is
+       unreachable or still starting, and shows a small notice while it waits. */
+
+const ENV = (import.meta as unknown as { env?: Record<string, string | undefined> }).env ?? {};
+const BASE = (ENV.VITE_API_URL || ENV.VITE_KDS_API_URL || "").trim().replace(/\/$/, "");
+
+const WAIT_MS = 90_000;      // a cold start is normally well under this
+const EVERY_MS = 3_000;
+const STARTING = new Set([502, 503, 504]);
+
+const TEXT: Record<string, [string, string]> = {
+  en: ["Starting the server", "This can take up to a minute after a quiet period. Signing you in as soon as it is ready."],
+  am: ["ሰርቨሩ እየተነሳ ነው", "ከእረፍት በኋላ እስከ አንድ ደቂቃ ሊወስድ ይችላል። ዝግጁ እንደሆነ ወዲያውኑ ያስገባዎታል።"],
+  om: ["Sarvariin ka'aa jira", "Boqonnaa booda hanga daqiiqaa tokko fudhachuu danda'a. Akkuma qophaa'een si seensisa."],
+};
+
+let notice: HTMLElement | null = null;
+function show(seconds: number): void {
+  const [title, body] = TEXT[document.documentElement.lang] ?? TEXT.en;
+  if (!notice) {
+    notice = document.createElement("div");
+    notice.setAttribute("role", "status");
+    notice.style.cssText = "position:fixed;left:50%;bottom:24px;transform:translateX(-50%);z-index:2000;width:min(420px,calc(100vw - 24px));" +
+      "padding:12px 16px;border-radius:12px;background:#171717;color:#fff;font:14px/1.45 system-ui,sans-serif;box-shadow:0 8px 24px rgba(0,0,0,.25)";
+    document.body.append(notice);
+  }
+  notice.innerHTML = "";
+  const strong = document.createElement("strong");
+  strong.textContent = `${title} · ${seconds}s`;
+  strong.style.cssText = "display:block;font-weight:600;font-variant-numeric:tabular-nums";
+  const span = document.createElement("span");
+  span.textContent = body;
+  span.style.opacity = "0.75";
+  notice.append(strong, span);
+}
+function hide(): void { notice?.remove(); notice = null; }
+
+const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+
+/** Start waking the server now, without waiting for the answer. */
+export function warm(): void {
+  if (BASE) void fetch(`${BASE}/health`, { cache: "no-store" }).catch(() => undefined);
+}
+
+/** fetch() that waits for a sleeping server instead of failing straight away.
+    Use it for sign-in and other requests that are safe to send again. */
+export async function wakeFetch(input: string, init?: RequestInit): Promise<Response> {
+  const began = Date.now();
+  try {
+    for (;;) {
+      let res: Response | null = null, failure: unknown = null;
+      try { res = await fetch(input, init); } catch (err) { failure = err; }
+      if (res && !STARTING.has(res.status)) return res;
+      const waited = Date.now() - began;
+      // no connection at all on this device: waiting will not help
+      if (waited + EVERY_MS > WAIT_MS || (failure && navigator.onLine === false)) {
+        if (res) return res;
+        throw failure;
+      }
+      show(Math.round(waited / 1000));
+      await sleep(EVERY_MS);
+    }
+  } finally { hide(); }
+}
+
+warm();
+
+================
+File: waiter/.env.example
+================
+# The Eirsha Ops backend. Required: the Waiter app has no offline demo.
+VITE_API_URL=https://eirsha-api.onrender.com
+# Optional: live-update address if it is not the backend's own (default: same host, /ws)
+# VITE_WS_URL=wss://eirsha-api.onrender.com/ws
+
+================
+File: waiter/capacitor.config.json
+================
+{
+  "appId": "app.seer.waiter",
+  "appName": "SEER Waiter",
+  "webDir": "dist",
+  "backgroundColor": "#141415",
+  "android": { "backgroundColor": "#141415" }
+}
+
+================
+File: waiter/index.html
+================
+<!doctype html>
+<html lang="en" data-theme="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <link rel="icon" type="image/png" href="/favicon.png">
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="theme-color" content="#141415" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="SEER Waiter" />
+    <title>SEER · Waiter</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Hanken+Grotesk:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500;600&family=Noto+Sans+Ethiopic:wght@400;500;600&display=swap"
+      rel="stylesheet"
+    />
+  </head>
+  <body>
+    <div id="app"></div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
+
+================
+File: waiter/package.json
+================
+{
+  "name": "eirsha-waiter",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": { "dev": "vite", "build": "tsc && vite build", "preview": "vite preview" },
+  "devDependencies": { "typescript": "^5.6.0", "vite": "^5.4.0" }
+}
+
+================
+File: waiter/README.md
+================
+# Eirsha · Waiter
+
+Phone-first table service for floor staff. Same backend as every other Eirsha app.
+
+## Screens
+
+| Screen | What it is for |
+|---|---|
+| Sign in | Staff code + PIN (floor roles), or username + password |
+| Floor (home) | Every table: status, guests, time open, total, waiter. Filters: My tables · All · Free · Bill. Search by table or order number |
+| Check → Menu | Categories, search, fasting filter, course picker; tap a dish to add it |
+| Check → Check | Items grouped: New · Sending · Ready to serve · Held · In kitchen · Served · Voided, with totals |
+| Sheets | Guests, item options (quantity, course, options, kitchen note), send choices, void reason, transfer, move table, table note, payment, manage tables, profile |
+
+## Who does what
+
+- **Waiter** owns the table: opens it, orders, sends courses, marks served, asks for the bill. May take Telebirr / CBE Birr at the table, never cash.
+- **Cashier** (Sales staff) signs in to the same app, opens the **Bill** filter and takes the payment, cash included. They cannot change the order.
+- **Manager / Admin** sees every table and can act on any of them; sets up and renames tables.
+
+## Table status (worked out by the backend, most urgent first)
+
+`BILL` bill asked for → `READY` food waiting in the kitchen → `IN_KITCHEN` → `SERVED` → `SEATED` → `FREE`
+
+Item state: `HELD` (on the check, not fired) → `SENT` → `PREPARING` → `READY` → `SERVED`, or `VOIDED`.
+
+## Poor network
+
+Dishes are picked on the phone first, so taking an order never waits. Every write goes through a queue kept on
+the phone and is retried with the same Idempotency key until the server answers; the menu and the last floor are
+cached. The floor updates live over the backend's WebSocket (`/ws?topics=floor`) with polling underneath.
+
+## API (all under `/floor`, see `api/eirsha_api/routes/floor.py`)
+
+`GET /floor` · `GET /floor/menu` · `POST /floor/tables/{id}/open` · `GET /floor/orders/{id}` ·
+`POST /floor/orders/{id}/items|fire|served|bill|transfer|payments|close` · `PUT /floor/orders/{id}` ·
+`POST /floor/lines/{id}/remove` · `POST /floor/tables` · `PUT /floor/tables/{id}` · `POST /auth/staff-pin`
+
+## Run
+
+    cp .env.example .env      # VITE_API_URL=https://eirsha-api.onrender.com
+    npm install && npm run dev
+
+Deploy on Vercel as `eirsha-waiter`, root directory `apps/waiter`.
+
+## Install on a phone
+
+The Waiter is an installable web app (PWA). Open the deployed address in Chrome on Android and choose
+**Install on this phone** on the sign-in screen (or Chrome menu → Install app). On iPhone, open it in Safari,
+tap Share, then **Add to Home Screen**. It then opens full screen from its own icon and starts without a signal;
+orders taken offline are queued and sent when the connection returns. It needs HTTPS (Vercel provides it).
+
+## Android app
+
+`.github/workflows/android-apps.yml` packages this app with Capacitor and builds an APK on GitHub whenever
+`apps/waiter` changes on `main` (or when run by hand from the Actions tab, where the server address can be changed).
+The APK is published as the **waiter-android** release: open it on the phone, download `SEER-Waiter.apk`, install.
+The app carries its own screens, so it does not need the Vercel site; it talks to the SEER server directly.
+It is a test build: each build is signed with a fresh key, so remove the old app before installing a newer one.
+A Play Store version needs a Google developer account and a permanent signing key.
+
+================
+File: waiter/tsconfig.json
+================
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "useDefineForClassFields": true,
+    "module": "ESNext",
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "moduleResolution": "bundler",
+    "skipLibCheck": true,
+    "isolatedModules": true,
+    "noEmit": true,
+    "strict": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "noFallthroughCasesInSwitch": true
+  },
+  "include": ["src"]
+}
+
+
+
+
+
+================================================================
+End of Codebase
+================================================================

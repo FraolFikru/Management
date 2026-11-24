@@ -6,7 +6,7 @@
    Every display name is a LocalizedText registered for tk().
    ========================================================= */
 
-import type { Branch, LocalizedText, LogType, ShiftCode, ShiftTemplate, UserRole } from "./types";
+import type { Branch, LeaveType, LocalizedText, LogType, ShiftCode, ShiftTemplate, UserRole } from "./types";
 import { registerText } from "./i18n";
 
 const L = (en: string, am: string, om: string): LocalizedText => ({ en, am, om });
@@ -118,3 +118,18 @@ export const SEVERITY = reg("sev", {
   MEDIUM: L("Medium", "መካከለኛ", "Giddugaleessa"),
   HIGH: L("High", "ከፍተኛ", "Ol aanaa"),
 });
+
+/* ---------- leaves ---------- */
+
+export const LEAVE_TYPES = reg<LeaveType>("leave", {
+  ANNUAL: L("Annual Leave", "ዓመታዊ ፈቃድ", "Eeyyama Waggaa"),
+  SICK: L("Sick Leave", "የህመም ፈቃድ", "Eeyyama Dhukkubaa"),
+  MATERNITY_PATERNITY: L("Maternity/Paternity", "የወሊድ ፈቃድ", "Eeyyama Dahumsaa"),
+  BEREAVEMENT: L("Bereavement Leave", "የሀዘን ፈቃድ", "Eeyyama Gadaa"),
+  UNPAID: L("Unpaid Leave", "ያለ ክፍያ ፈቃድ", "Eeyyama Kaffaltii Malee"),
+});
+export const LEAVE_TYPE_IDS = Object.keys(LEAVE_TYPES) as LeaveType[];
+export const isLeaveType = (v: string): v is LeaveType => v in LEAVE_TYPES;
+export const LEAVE_COLOR: Record<LeaveType, string> = {
+  ANNUAL: "#7fd1c7", SICK: "#ff7b6e", MATERNITY_PATERNITY: "#f29fb5", BEREAVEMENT: "#a395a8", UNPAID: "#8c96a3",
+};

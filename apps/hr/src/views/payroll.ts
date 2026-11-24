@@ -10,11 +10,15 @@ import { monthName, t } from "../i18n";
 import { addDays, money, num, parseDay, today } from "../format";
 import { PAYE_BRACKETS, PENSION_EMPLOYEE, PENSION_EMPLOYER } from "../catalog";
 import { workedHours } from "../seed";
-import { approvePayroll, db, employee, monthRange, payrollRun, payslip, reopenPayroll, state, user } from "../store";
+import {
+  approvePayroll, availableMonthsList, db, employee, fetchFrozenSlips, getFrozenSlips,
+  monthRange, payrollRun, payslip, reopenPayroll, state, user,
+} from "../store";
 import { esc, icon } from "../ui/dom";
-import { empty, fmtH, payLabel, pill, seg, staffCell, stampOf } from "../ui/shared";
+import { empty, fmtH, payLabel, pill, roleName, staffCell, stampOf } from "../ui/shared";
 import { toast } from "../ui/toast";
 import { rerender, type ActionMap } from "../ui/app";
+import { downloadXlsx } from "../xlsx";
 
 const monthLabel = (m: string): string => { const d = parseDay(`${m}-01`); return `${monthName(d.getMonth())} ${d.getFullYear()}`; };
 export const prevMonth = (): string => addDays(`${today().slice(0, 7)}-01`, -1).slice(0, 7);
@@ -25,6 +29,29 @@ function bracketText(taxable: number): string {
 }
 
 function slips(): { e: NonNullable<ReturnType<typeof employee>>; p: Payslip }[] {
+  const run = payrollRun(state.payMonth);
+  const approved = run.status === "APPROVED";
+  const paid = Boolean(run.paid);
+  const frozen = getFrozenSlips(state.payMonth);
+  if ((approved || paid) && frozen && frozen.length) {
+    return frozen.map((f) => {
+      const existing = employee(f.employeeId);
+      const e: NonNullable<ReturnType<typeof employee>> = existing ?? {
+        id: f.employeeId,
+        fullName: f.fullName,
+        role: f.role as any,
+        phone: "",
+        email: "",
+        branchId: state.branch,
+        status: "ACTIVE",
+        hireDate: "2024-01-01",
+        payType: f.payType as any,
+        hourlyRate: f.hourlyRate,
+        monthlySalary: f.monthlySalary,
+      };
+      return { e, p: f };
+    });
+  }
   const [from, to] = monthRange(state.payMonth);
   return db.employees
     .filter((e) => e.branchId === state.branch && e.hireDate <= to)
@@ -53,7 +80,59 @@ function breakdown(e: NonNullable<ReturnType<typeof employee>>, p: Payslip): str
     </dl>
     <p class="meta">${t("{n} shifts worked", { n: db.attendance.filter((a) => a.employeeId === e.id && a.shiftDate >= from && a.shiftDate <= to && a.status === "COMPLETED").length })} ·
       ${t("{h} on the clock", { h: fmtH(db.attendance.filter((a) => a.employeeId === e.id && a.shiftDate >= from && a.shiftDate <= to && a.status === "COMPLETED").reduce((s, a) => s + workedHours(a), 0)) })}</p>
+    <div class="slip-actions" style="margin-top:12px">
+      <button type="button" class="btn small" data-action="print-slip" data-value="${e.id}">${icon("printer")} ${t("Print slip")}</button>
+    </div>
   </div>`;
+}
+
+function exportPayrollXlsx(): void {
+  const rows = slips();
+  const m = state.payMonth;
+  const filename = `Payroll-${m}-${state.branch || "all"}.xlsx`;
+  downloadXlsx(filename, {
+    title: `${t("Payroll")} · ${monthLabel(m)}`,
+    columns: [
+      t("Employee ID"), t("Name"), t("Role"), t("Regular Hours"), t("Overtime Hours"),
+      t("Base Pay"), t("Overtime Pay"), t("Gross Pay"), t("Income Tax"), t("Pension (7%)"),
+      t("Net Pay"), t("Employer Pension (11%)")
+    ],
+    rows: rows.map(({ e, p }) => [
+      e.id, e.fullName, roleName(e.role), p.regularHours, p.overtimeHours,
+      p.basePay, p.overtimePay, p.grossTaxable, p.incomeTax, p.pensionEmployee,
+      p.netPay, p.pensionEmployer
+    ])
+  });
+}
+
+function printPayslip(e: NonNullable<ReturnType<typeof employee>>, p: Payslip, month: string): void {
+  const w = window.open("", "_blank", "width=700,height=800");
+  if (!w) return;
+  w.document.write(`<!DOCTYPE html><html><head><title>${esc(t("Payslip"))} - ${esc(e.fullName)}</title>
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; padding: 32px; color: #111; }
+    h1 { font-size: 20px; margin: 0 0 4px 0; }
+    p { margin: 0 0 16px 0; color: #666; font-size: 14px; }
+    table { width: 100%; border-collapse: collapse; margin-top: 16px; font-size: 14px; }
+    th, td { text-align: left; padding: 8px 0; border-bottom: 1px solid #eee; }
+    td.num, th.num { text-align: right; }
+    .net-row { font-size: 16px; font-weight: bold; border-top: 2px solid #111; border-bottom: 2px solid #111; }
+    @media print { body { padding: 0; } }
+  </style></head><body>
+  <h1>${esc(t("Payslip"))} · ${esc(monthLabel(month))}</h1>
+  <p>${esc(e.fullName)} · ${esc(e.id)} · ${esc(roleName(e.role))}</p>
+  <table>
+    <tr><td>${esc(t("Base pay"))}</td><td class="num">${money(p.basePay, 2)}</td></tr>
+    <tr><td>${esc(t("Overtime"))} (${fmtH(p.overtimeHours)})</td><td class="num">${money(p.overtimePay, 2)}</td></tr>
+    <tr><td><strong>${esc(t("Gross taxable"))}</strong></td><td class="num"><strong>${money(p.grossTaxable, 2)}</strong></td></tr>
+    <tr><td>${esc(t("Income tax (PAYE)"))}</td><td class="num bad">−${money(p.incomeTax, 2)}</td></tr>
+    <tr><td>${esc(t("Pension (employee 7%)"))}</td><td class="num bad">−${money(p.pensionEmployee, 2)}</td></tr>
+    <tr class="net-row"><td>${esc(t("Net pay"))}</td><td class="num">${money(p.netPay, 2)}</td></tr>
+    <tr><td>${esc(t("Employer pension (11%)"))}</td><td class="num">${money(p.pensionEmployer, 2)}</td></tr>
+  </table>
+  <script>window.onload = function() { window.print(); };</script>
+  </body></html>`);
+  w.document.close();
 }
 
 export function renderPayroll(): string {
@@ -61,16 +140,30 @@ export function renderPayroll(): string {
   const run = payrollRun(state.payMonth);
   const sum = (k: keyof Payslip): number => rows.reduce((s, r) => s + (r.p[k] as number), 0);
   const cur = today().slice(0, 7);
-  const months = [prevMonth(), cur];
+  const months = availableMonthsList();
   const approved = run.status === "APPROVED";
+  const paid = Boolean(run.paid);
+
+  if ((approved || paid) && getFrozenSlips(state.payMonth) === undefined) {
+    void fetchFrozenSlips(state.payMonth).then(() => rerender());
+  }
+
   return `
     <div class="page-head"><div><h1 tabindex="-1">${t("Payroll")}</h1>
       <p>${t("Base pay + overtime − income tax − 7% pension. Rules: PAYE after Proclamation 1395/2025; overtime per Labour Proclamation 1156/2019.")}</p></div>
-      <div class="head-controls">${seg("pay-month", state.payMonth, months.map((m) => [m, m === cur ? `${monthLabel(m)} · ${t("to date")}` : monthLabel(m)] as const), t("Month"), "small")}</div></div>
-    <div class="pay-status card ${approved ? "ok" : ""}">
-      <div>${approved ? pill("good", t("Approved")) : pill("warn", t("Draft"))}
-        <span>${approved && run.approvedBy && run.approvedAt ? stampOf(run.approvedBy, run.approvedAt, t("Approved by")) : state.payMonth === cur ? t("Month in progress — figures are month to date.") : t("Check the figures, then approve.")}</span></div>
-      ${approved ? `<button type="button" class="btn small ghost" data-action="pay-reopen">${t("Reopen")}</button>`
+      <div class="head-controls month-nav" style="display:flex;align-items:center;gap:6px">
+        <button type="button" class="btn icon-btn small" data-action="pay-prev" aria-label="${t("Previous month")}">${icon("chevl")}</button>
+        <label class="month-select-label sr" for="payMonthSelect">${t("Month")}</label>
+        <select id="payMonthSelect" class="input small" data-bind="pay.month">
+          ${months.map((m) => `<option value="${m}" ${m === state.payMonth ? "selected" : ""}>${esc(monthLabel(m))}${m === cur ? ` · ${t("to date")}` : ""}</option>`).join("")}
+        </select>
+        <button type="button" class="btn icon-btn small" data-action="pay-next" aria-label="${t("Next month")}">${icon("chevr")}</button>
+        <button type="button" class="btn small" data-action="export-payroll">${icon("download")} ${t("Export Excel")}</button>
+      </div></div>
+    <div class="pay-status card ${approved || paid ? "ok" : ""}">
+      <div>${paid ? pill("good", t("Paid")) : approved ? pill("good", t("Approved")) : pill("warn", t("Draft"))}
+        <span>${paid ? t("Paid by Finance — locked") : approved && run.approvedBy && run.approvedAt ? stampOf(run.approvedBy, run.approvedAt, t("Approved by")) : state.payMonth === cur ? t("Month in progress — figures are month to date.") : t("Check the figures, then approve.")}</span></div>
+      ${paid ? "" : approved ? `<button type="button" class="btn small ghost" data-action="pay-reopen">${t("Reopen")}</button>`
         : `<button type="button" class="btn primary" data-action="pay-approve" ${state.payMonth === cur ? "disabled title=\"" + t("You can approve after the month ends") + "\"" : ""}>${icon("check")} ${t("Approve payroll")}</button>`}
     </div>
     <div class="stat-row six">
@@ -119,12 +212,32 @@ export function renderPayroll(): string {
 }
 
 export const payrollActions: ActionMap = {
-  "pay-month": (el) => {
-    const v = el.dataset.value ?? "";
-    if (!/^\d{4}-\d{2}$/.test(v)) return;
-    state.payMonth = v;
-    state.payOpen = null;
-    rerender(`[data-action="pay-month"][data-value="${v}"]`);
+  "pay-prev": () => {
+    const months = availableMonthsList();
+    const idx = months.indexOf(state.payMonth);
+    if (idx !== -1 && idx < months.length - 1) {
+      state.payMonth = months[idx + 1];
+      state.payOpen = null;
+      rerender('[data-action="pay-prev"]');
+    }
+  },
+  "pay-next": () => {
+    const months = availableMonthsList();
+    const idx = months.indexOf(state.payMonth);
+    if (idx > 0) {
+      state.payMonth = months[idx - 1];
+      state.payOpen = null;
+      rerender('[data-action="pay-next"]');
+    }
+  },
+  "export-payroll": () => {
+    exportPayrollXlsx();
+  },
+  "print-slip": (el) => {
+    const id = el.dataset.value ?? "";
+    const list = slips();
+    const item = list.find((x) => x.e.id === id);
+    if (item) printPayslip(item.e, item.p, state.payMonth);
   },
   "pay-open": (el) => {
     const id = el.dataset.value ?? "";
@@ -139,9 +252,8 @@ export const payrollActions: ActionMap = {
   },
   "pay-reopen": () => {
     const m = state.payMonth;
-    const run = { ...payrollRun(m) };
     reopenPayroll(m);
     rerender('[data-action="pay-approve"]');
-    toast(t("Payroll for {m} reopened", { m: monthLabel(m) }), () => { Object.assign(payrollRun(m), run); rerender(); });
+    toast(t("Payroll for {m} reopened", { m: monthLabel(m) }), () => { approvePayroll(m); rerender(); });
   },
 };

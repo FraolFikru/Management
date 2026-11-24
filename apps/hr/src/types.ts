@@ -20,6 +20,7 @@ export interface Employee {
   monthlySalary?: number;
   branchId: string;
   status: "ACTIVE" | "INACTIVE";
+  staffNo?: string;
 }
 
 export interface ShiftRecord {
@@ -49,6 +50,7 @@ export interface EmployeeProfile extends Employee {
   hireDate: string;
   /** HOURLY: paid hourlyRate × regular hours. MONTHLY: paid monthlySalary; hourlyRate is used for overtime. */
   payType: "HOURLY" | "MONTHLY";
+  pin?: string;
 }
 
 export interface Branch {
@@ -146,3 +148,25 @@ export interface PerformanceLog {
 }
 
 export type FieldErrors = Partial<Record<string, string>>;
+
+/* --- leave & time-off --- */
+
+export type LeaveType = "ANNUAL" | "SICK" | "MATERNITY_PATERNITY" | "BEREAVEMENT" | "UNPAID";
+
+export interface LeaveRequest {
+  id: string;
+  employeeId: string;
+  employeeName: string;
+  branchId: string;
+  leaveType: LeaveType;
+  startDate: string;
+  endDate: string;
+  days: number;
+  isPaid: boolean;
+  status: "PENDING" | "APPROVED" | "REJECTED";
+  note?: string;
+  requestedBy: string;
+  decidedBy?: string;
+  decidedAt?: string;
+  createdAt: string;
+}

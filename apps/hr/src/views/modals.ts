@@ -2,13 +2,13 @@
    mark absent. One open at a time; focus is trapped inside and returned
    to the opener; Escape closes. */
 
-import type { EmployeeProfile, FieldErrors, LogType, UserRole } from "../types";
+import type { EmployeeProfile, FieldErrors, LogType, ShiftCode, UserRole } from "../types";
 import { t, tk, weekdayName } from "../i18n";
-import { addDays, fmtDay, money, parseAmount, parseDay, today } from "../format";
-import { BRANCHES, LOG_COLOR, LOG_IDS, MONTH_HOURS, ROLE_IDS, SHIFTS, SHIFT_COLOR, isLogType, isRole } from "../catalog";
-import { workedHours } from "../seed";
+import { addDays, fmtDay, fmtTime, money, parseAmount, parseDay, today } from "../format";
+import { BRANCHES, LOG_COLOR, LOG_IDS, MONTH_HOURS, ROLE_IDS, SHIFTS, SHIFT_COLOR, SHIFT_IDS, isLogType, isRole, isShift } from "../catalog";
+import { at, workedHours } from "../seed";
 import {
-  addLog, db, employee, entryFor, latestRating, markAbsent, payslip, punctuality, removeLog, restoreAttendance, saveEmployee, snapshot, state, undoHire, user, type Modal,
+  addLog, breakMinutes, db, editAttendanceRecord, employee, entryFor, isOwner, latestRating, manualAttendanceRecord, markAbsent, payslip, punctuality, removeLog, restoreAttendance, saveEmployee, snapshot, state, undoHire, unscheduledAttendanceRecord, user, type Modal,
 } from "../store";
 import { $, $$, esc, icon } from "../ui/dom";
 import { avatar, clearErrors, dot, errText, fmtH, invalid, pill, roleName, showErrors, stars } from "../ui/shared";
@@ -35,6 +35,18 @@ interface LogDraft { employeeId: string; type: LogType | ""; rating: number; sev
 let ld: LogDraft = { employeeId: "", type: "", rating: 0, severity: "LOW", note: "", reference: "" };
 let absentNote = "";
 
+interface EditAttDraft {
+  id: string; status: "SCHEDULED" | "CLOCKED_IN" | "COMPLETED" | "ABSENT";
+  clockIn: string; clockOut: string; breakMinutes: string; reason: string;
+}
+let ead: EditAttDraft = { id: "", status: "COMPLETED", clockIn: "", clockOut: "", breakMinutes: "0", reason: "" };
+
+interface AddAttDraft {
+  employeeId: string; date: string; shift: ShiftCode; isToday: boolean; liveClockIn: boolean;
+  clockIn: string; clockOut: string; breakMinutes: string; reason: string;
+}
+let aad: AddAttDraft = { employeeId: "", date: today(), shift: "MORNING", isToday: true, liveClockIn: true, clockIn: "08:00", clockOut: "", breakMinutes: "0", reason: "" };
+
 export function openModal(m: Exclude<Modal, null>, from: HTMLElement): void {
   opener = from;
   state.modal = m;
@@ -48,6 +60,24 @@ export function openModal(m: Exclude<Modal, null>, from: HTMLElement): void {
   }
   if (m.kind === "log") ld = { employeeId: m.employeeId ?? "", type: "", rating: 0, severity: "LOW", note: "", reference: "" };
   if (m.kind === "absent") absentNote = "";
+  if (m.kind === "edit-attendance") {
+    const a = db.attendance.find((x) => x.id === m.id);
+    ead = a ? {
+      id: a.id,
+      status: a.status,
+      clockIn: a.clockIn ? fmtTime(a.clockIn) : SHIFTS[a.shift].start,
+      clockOut: a.clockOut ? fmtTime(a.clockOut) : "",
+      breakMinutes: String(Math.round(breakMinutes(a))),
+      reason: "",
+    } : { id: "", status: "COMPLETED", clockIn: "", clockOut: "", breakMinutes: "0", reason: "" };
+  }
+  if (m.kind === "add-attendance") {
+    const d = m.date || today();
+    aad = {
+      employeeId: "", date: d, shift: "MORNING", isToday: d === today(), liveClockIn: d === today(),
+      clockIn: SHIFTS.MORNING.start, clockOut: "", breakMinutes: "0", reason: "",
+    };
+  }
   renderModal();
 }
 
@@ -69,6 +99,11 @@ function employeeForm(id: string | null): string {
   const e: FieldErrors = state.errors;
   const monthly = ed.payType === "MONTHLY";
   const derived = monthly && parseAmount(ed.monthlySalary) > 0 ? parseAmount(ed.monthlySalary) / MONTH_HOURS : 0;
+  const owner = isOwner();
+  const currentRole = ed.role;
+  const isExistingTrusted = (currentRole === "ADMIN" || currentRole === "OWNER") && Boolean(id);
+  const availableRoles = ROLE_IDS.filter((r) => owner || (r !== "ADMIN" && r !== "OWNER") || r === currentRole);
+  const roleDisabled = !owner && isExistingTrusted;
   return `<form id="employeeForm" class="form" novalidate>
     <div class="row">
       <div class="field"><label for="eName">${t("Full Name")}</label><input id="eName" class="input" autocomplete="off" value="${esc(ed.fullName)}" data-bind="emp.fullName" ${invalid(e, "fullName")}>${errText(e, "fullName")}</div>
@@ -79,7 +114,7 @@ function employeeForm(id: string | null): string {
       <div class="field"><label for="eHire">${t("Hire date")}</label><input id="eHire" class="input" type="date" max="${today()}" value="${esc(ed.hireDate)}" data-bind="emp.hireDate"></div>
     </div>
     <div class="row">
-      <div class="field"><label for="eRole">${t("Role")}</label><select id="eRole" class="input" data-bind="emp.role">${ROLE_IDS.map((r) => `<option value="${r}" ${ed.role === r ? "selected" : ""}>${esc(roleName(r))}</option>`).join("")}</select></div>
+      <div class="field"><label for="eRole">${t("Role")}</label><select id="eRole" class="input" data-bind="emp.role" ${roleDisabled ? "disabled" : ""}>${availableRoles.map((r) => `<option value="${r}" ${ed.role === r ? "selected" : ""}>${esc(roleName(r))}</option>`).join("")}</select></div>
       <div class="field"><label for="eBranch">${t("Branch Assignment")}</label><select id="eBranch" class="input" data-bind="emp.branchId">${BRANCHES.map((b) => `<option value="${b.id}" ${ed.branchId === b.id ? "selected" : ""}>${esc(tk(b.nameKey))}</option>`).join("")}</select></div>
     </div>
     <div class="field"><span class="label" id="payLbl">${t("Pay basis")}</span>
@@ -257,6 +292,150 @@ export function submitAbsent(): void {
   });
 }
 
+/* ---------- edit attendance ---------- */
+
+function editAttendanceForm(id: string): string {
+  const e: FieldErrors = state.errors;
+  const a = db.attendance.find((x) => x.id === id);
+  if (!a) return `<p class="meta">${t("Record not found")}</p>`;
+  return `<form id="editAttendanceForm" class="form" novalidate>
+    <p class="modal-summary"><strong>${esc(a.employeeName)}</strong> · ${esc(tk(`shift.${a.shift}`))} · ${esc(a.shiftDate)}</p>
+    <div class="field"><span class="label" id="eaStLbl">${t("Status")}</span>
+      <div class="seg" role="group" aria-labelledby="eaStLbl">
+        <button type="button" data-action="ea-status" data-value="COMPLETED" aria-pressed="${ead.status === "COMPLETED"}">${t("Completed")}</button>
+        <button type="button" data-action="ea-status" data-value="CLOCKED_IN" aria-pressed="${ead.status === "CLOCKED_IN"}">${t("On shift")}</button>
+        <button type="button" data-action="ea-status" data-value="ABSENT" aria-pressed="${ead.status === "ABSENT"}">${t("Absent")}</button>
+        <button type="button" data-action="ea-status" data-value="SCHEDULED" aria-pressed="${ead.status === "SCHEDULED"}">${t("Scheduled")}</button>
+      </div>
+    </div>
+    ${ead.status !== "ABSENT" && ead.status !== "SCHEDULED" ? `
+    <div class="row">
+      <div class="field"><label for="eaIn">${t("Clock in")}</label><input id="eaIn" class="input" type="time" value="${esc(ead.clockIn)}" data-bind="ea.clockIn" ${invalid(e, "clockIn")}>${errText(e, "clockIn")}</div>
+      ${ead.status === "COMPLETED" ? `<div class="field"><label for="eaOut">${t("Clock out")}</label><input id="eaOut" class="input" type="time" value="${esc(ead.clockOut)}" data-bind="ea.clockOut" ${invalid(e, "clockOut")}>${errText(e, "clockOut")}</div>` : ""}
+    </div>
+    <div class="field"><label for="eaBreak">${t("Break time (minutes)")}</label><input id="eaBreak" class="input num-in" type="number" min="0" max="240" value="${esc(ead.breakMinutes)}" data-bind="ea.breakMinutes"></div>
+    ` : ""}
+    <div class="field"><label for="eaReason">${t("Reason for correction")}</label><input id="eaReason" class="input" autocomplete="off" placeholder="${t("e.g. forgot to clock out, adjusted time")}" value="${esc(ead.reason)}" data-bind="ea.reason" ${invalid(e, "reason")}>${errText(e, "reason")}</div>
+    <div class="modal-foot">
+      <small class="stamp">${icon("user")} ${t("Saved by {name} ({id})", { name: esc(user().fullName), id: esc(user().id) })}</small>
+      <div class="form-actions"><button type="button" class="btn" data-action="modal-close">${t("Cancel")}</button>
+        <button type="submit" class="btn primary">${icon("check")} ${t("Save correction")}</button></div>
+    </div>
+  </form>`;
+}
+
+export function submitEditAttendance(): void {
+  const m = state.modal;
+  if (!m || m.kind !== "edit-attendance") return;
+  const a0 = db.attendance.find((x) => x.id === m.id);
+  if (!a0) return;
+  const errors: FieldErrors = {};
+  if (!ead.reason.trim()) errors.reason = t("Enter a reason for this correction.");
+  if (ead.status === "COMPLETED" || ead.status === "CLOCKED_IN") {
+    if (!ead.clockIn) errors.clockIn = t("Enter a clock-in time.");
+    if (ead.status === "COMPLETED" && !ead.clockOut) errors.clockOut = t("Enter a clock-out time.");
+    if (ead.clockIn && ead.clockOut && ead.clockOut <= ead.clockIn) errors.clockOut = t("Clock-out must be after clock-in.");
+  }
+  if (showErrors(errors, ["reason", "clockIn", "clockOut"])) return;
+
+  const day = a0.shiftDate;
+  const ciIso = ead.clockIn ? at(day, ead.clockIn) : "";
+  const coIso = ead.status === "COMPLETED" && ead.clockOut ? at(day, ead.clockOut) : null;
+  const bm = Number(ead.breakMinutes) || 0;
+  const breaks = bm > 0 && ead.clockIn ? [{ start: at(day, ead.clockIn, 120), end: at(day, ead.clockIn, 120 + bm) }] : [];
+
+  const before = snapshot(a0);
+  editAttendanceRecord(a0.id, {
+    clockIn: ciIso, clockOut: coIso, breaks, status: ead.status, reason: ead.reason.trim(),
+  });
+  closeModal();
+  rerender();
+  toast(t("Attendance corrected for {name}", { name: a0.employeeName }), () => {
+    restoreAttendance(before);
+    rerender();
+  });
+}
+
+/* ---------- add / unscheduled attendance ---------- */
+
+function addAttendanceForm(): string {
+  const e: FieldErrors = state.errors;
+  const availableStaff = db.employees.filter((x) => x.branchId === state.branch && x.status === "ACTIVE");
+  return `<form id="addAttendanceForm" class="form" novalidate>
+    <div class="field"><label for="aaEmp">${t("Employee")}</label>
+      <select id="aaEmp" class="input" data-bind="aa.employeeId" ${invalid(e, "employee")}>
+        <option value="">${t("Choose…")}</option>
+        ${availableStaff.map((s) => `<option value="${s.id}" ${aad.employeeId === s.id ? "selected" : ""}>${esc(s.fullName)} · ${esc(roleName(s.role))}</option>`).join("")}
+      </select>${errText(e, "employee")}
+    </div>
+    <div class="row">
+      <div class="field"><label for="aaDate">${t("Date")}</label><input id="aaDate" class="input" type="date" max="${today()}" value="${esc(aad.date)}" data-bind="aa.date"></div>
+      <div class="field"><label for="aaShift">${t("Shift")}</label>
+        <select id="aaShift" class="input" data-bind="aa.shift">
+          ${SHIFT_IDS.map((s) => `<option value="${s}" ${aad.shift === s ? "selected" : ""}>${esc(tk(`shift.${s}`))} (${SHIFTS[s].start}–${SHIFTS[s].end})</option>`).join("")}
+        </select>
+      </div>
+    </div>
+    ${aad.isToday ? `
+    <div class="field"><span class="label" id="aaModeLbl">${t("Action")}</span>
+      <div class="seg" role="group" aria-labelledby="aaModeLbl">
+        <button type="button" data-action="aa-live" data-value="1" aria-pressed="${aad.liveClockIn}">${t("Clock in now (live)")}</button>
+        <button type="button" data-action="aa-live" data-value="0" aria-pressed="${!aad.liveClockIn}">${t("Enter custom times")}</button>
+      </div>
+    </div>
+    ` : ""}
+    ${!aad.isToday || !aad.liveClockIn ? `
+    <div class="row">
+      <div class="field"><label for="aaIn">${t("Clock in")}</label><input id="aaIn" class="input" type="time" value="${esc(aad.clockIn)}" data-bind="aa.clockIn" ${invalid(e, "clockIn")}>${errText(e, "clockIn")}</div>
+      <div class="field"><label for="aaOut">${t("Clock out")}</label><input id="aaOut" class="input" type="time" value="${esc(aad.clockOut)}" data-bind="aa.clockOut" ${invalid(e, "clockOut")}>${errText(e, "clockOut")}</div>
+    </div>
+    <div class="field"><label for="aaBreak">${t("Break time (minutes)")}</label><input id="aaBreak" class="input num-in" type="number" min="0" max="240" value="${esc(aad.breakMinutes)}" data-bind="aa.breakMinutes"></div>
+    <div class="field"><label for="aaReason">${t("Reason / note")}</label><input id="aaReason" class="input" autocomplete="off" placeholder="${t("e.g. covering shift, walk-in")}" value="${esc(aad.reason)}" data-bind="aa.reason" ${invalid(e, "reason")}>${errText(e, "reason")}</div>
+    ` : ""}
+    <div class="modal-foot">
+      <small class="stamp">${icon("user")} ${t("Saved by {name} ({id})", { name: esc(user().fullName), id: esc(user().id) })}</small>
+      <div class="form-actions"><button type="button" class="btn" data-action="modal-close">${t("Cancel")}</button>
+        <button type="submit" class="btn primary">${icon("check")} ${aad.isToday && aad.liveClockIn ? t("Clock in staff") : t("Record attendance")}</button></div>
+    </div>
+  </form>`;
+}
+
+export function submitAddAttendance(): void {
+  const m = state.modal;
+  if (!m || m.kind !== "add-attendance") return;
+  const errors: FieldErrors = {};
+  if (!aad.employeeId) errors.employee = t("Choose an employee.");
+  if (!aad.isToday || !aad.liveClockIn) {
+    if (!aad.clockIn) errors.clockIn = t("Enter a clock-in time.");
+    if (aad.clockIn && aad.clockOut && aad.clockOut <= aad.clockIn) errors.clockOut = t("Clock-out must be after clock-in.");
+    if (!aad.reason.trim()) errors.reason = t("Enter a reason or note.");
+  }
+  if (showErrors(errors, ["employee", "clockIn", "clockOut", "reason"])) return;
+
+  const emp = employee(aad.employeeId);
+  const empName = emp?.fullName ?? aad.employeeId;
+
+  if (aad.isToday && aad.liveClockIn) {
+    unscheduledAttendanceRecord(aad.employeeId, aad.shift);
+    closeModal();
+    rerender();
+    toast(t("{name} clocked in for {shift}", { name: empName, shift: tk(`shift.${aad.shift}`) }));
+  } else {
+    const day = aad.date;
+    const ciIso = at(day, aad.clockIn);
+    const coIso = aad.clockOut ? at(day, aad.clockOut) : null;
+    const bm = Number(aad.breakMinutes) || 0;
+    const breaks = bm > 0 ? [{ start: at(day, aad.clockIn, 120), end: at(day, aad.clockIn, 120 + bm) }] : [];
+    manualAttendanceRecord({
+      employeeId: aad.employeeId, date: day, shift: aad.shift, clockIn: ciIso, clockOut: coIso,
+      breaks, reason: aad.reason.trim(),
+    });
+    closeModal();
+    rerender();
+    toast(t("Attendance logged for {name}", { name: empName }));
+  }
+}
+
 /* ---------- frame ---------- */
 
 export function renderModal(): void {
@@ -265,8 +444,16 @@ export function renderModal(): void {
   if (!root) return;
   if (!m) { root.innerHTML = ""; return; }
   const title = m.kind === "employee" ? (m.id ? t("Edit employee") : t("Add employee"))
-    : m.kind === "profile" ? t("Employee profile") : m.kind === "log" ? t("New performance entry") : t("Mark absent");
-  const body = m.kind === "employee" ? employeeForm(m.id) : m.kind === "profile" ? profile(m.id) : m.kind === "log" ? logForm() : absentForm(m.id);
+    : m.kind === "profile" ? t("Employee profile") : m.kind === "log" ? t("New performance entry")
+    : m.kind === "edit-attendance" ? t("Edit attendance")
+    : m.kind === "add-attendance" ? t("Add / Clock in staff")
+    : t("Mark absent");
+  const body = m.kind === "employee" ? employeeForm(m.id)
+    : m.kind === "profile" ? profile(m.id)
+    : m.kind === "log" ? logForm()
+    : m.kind === "edit-attendance" ? editAttendanceForm(m.id)
+    : m.kind === "add-attendance" ? addAttendanceForm()
+    : absentForm(m.id);
   root.innerHTML = `<div class="modal-backdrop" data-action="modal-close"></div>
     <div class="modal ${m.kind === "profile" ? "wide" : ""}" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
       <div class="modal-head"><h2 id="modalTitle">${title}</h2>
@@ -274,7 +461,12 @@ export function renderModal(): void {
       ${body}
     </div>`;
   document.body.classList.add("modal-open");
-  const first = m.kind === "employee" ? "#eName" : m.kind === "log" ? (ld.employeeId ? '[data-action="log-kind"]' : "#lEmp") : m.kind === "absent" ? "#abNote" : '[data-action="profile-edit"]';
+  const first = m.kind === "employee" ? "#eName"
+    : m.kind === "log" ? (ld.employeeId ? '[data-action="log-kind"]' : "#lEmp")
+    : m.kind === "absent" ? "#abNote"
+    : m.kind === "edit-attendance" ? '[data-action="ea-status"]'
+    : m.kind === "add-attendance" ? "#aaEmp"
+    : '[data-action="profile-edit"]';
   $<HTMLElement>(first)?.focus();
 }
 
@@ -294,10 +486,36 @@ export function onModalInput(scope: string, key: string, value: string): void {
     else if (key === "note") { ld.note = value; clearErrors(["note"]); }
     else if (key === "reference") ld.reference = value;
   } else if (scope === "absent") absentNote = value;
+  else if (scope === "ea") {
+    if (key in ead) (ead as unknown as Record<string, string>)[key] = value;
+    clearErrors([key]);
+  } else if (scope === "aa") {
+    if (key === "date") {
+      aad.date = value;
+      aad.isToday = value === today();
+      if (!aad.isToday) aad.liveClockIn = false;
+      renderModal();
+    } else if (key === "shift" && isShift(value)) {
+      aad.shift = value;
+      aad.clockIn = SHIFTS[value].start;
+      renderModal();
+    } else {
+      if (key in aad) (aad as unknown as Record<string, string>)[key] = value;
+      clearErrors([key]);
+    }
+  }
 }
 
 export const modalActions: ActionMap = {
   "modal-close": () => closeModal(),
+  "ea-status": (el) => {
+    const v = el.dataset.value as EditAttDraft["status"];
+    if (v) { ead.status = v; renderModal(); }
+  },
+  "aa-live": (el) => {
+    aad.liveClockIn = el.dataset.value === "1";
+    renderModal();
+  },
   "emp-pay": (el) => { ed.payType = el.dataset.value === "MONTHLY" ? "MONTHLY" : "HOURLY"; clearErrors(["pay"]); renderModal(); $<HTMLElement>(`[data-action="emp-pay"][data-value="${ed.payType}"]`)?.focus(); },
   "emp-status": (el) => { ed.status = el.dataset.value === "INACTIVE" ? "INACTIVE" : "ACTIVE"; $$<HTMLElement>('[data-action="emp-status"]').forEach((b) => b.setAttribute("aria-pressed", String(b === el))); },
   "profile-edit": (el) => { const keep = opener; openModal({ kind: "employee", id: el.dataset.value ?? null }, keep ?? el); },

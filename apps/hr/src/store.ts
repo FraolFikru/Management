@@ -6,7 +6,7 @@
    ========================================================= */
 
 import type {
-  AttendanceRecord, EmployeeProfile, FieldErrors, LogType, Payslip, PerformanceLog, ScheduleEntry, ShiftCode, SupportedLanguage,
+  AttendanceRecord, BreakPeriod, EmployeeProfile, FieldErrors, LeaveRequest, LeaveType, LogType, Payslip, PerformanceLog, ScheduleEntry, ShiftCode, SupportedLanguage,
   UserRole, ViewId,
 } from "./types";
 import { LATE_GRACE_MIN, MONTH_HOURS, NORMAL_DAY_HOURS, PENSION_EMPLOYEE, PENSION_EMPLOYER, SHIFTS, incomeTax } from "./catalog";
@@ -14,7 +14,7 @@ import { at, generateSeed, newId, overtimeMultiplier, weekStart, workedHours } f
 import { addDays, dayOf, localDay, parseDay, round2, today } from "./format";
 import { BRANCHES } from "./catalog";
 import { registerText } from "./i18n";
-import { isLive, loadAll, remote, sessionUser, signOut as apiSignOut } from "./api";
+import { isLive, loadAll, remote, sessionUser, setActiveBranch, signOut as apiSignOut, type FrozenPayrollResponse } from "./api";
 
 /* ---------- UI state ---------- */
 
@@ -23,6 +23,9 @@ export type Modal =
   | { kind: "profile"; id: string }
   | { kind: "log"; employeeId: string | null }
   | { kind: "absent"; id: string }
+  | { kind: "edit-attendance"; id: string }
+  | { kind: "add-attendance"; date: string }
+  | { kind: "leave"; employeeId: string | null }
   | null;
 
 export interface UiState {
@@ -96,6 +99,8 @@ export const db = {
   attendance: seed.attendance,
   logs: seed.logs,
   payroll: seed.payroll,
+  leaves: [] as LeaveRequest[],
+  availableMonths: [] as string[],
 };
 
 export const employee = (id: string): EmployeeProfile | undefined => db.employees.find((e) => e.id === id);
@@ -107,6 +112,8 @@ export const user = (): EmployeeProfile => employee(state.userId) ?? db.employee
    Clock buttons for one shift are sent in order (clock in → break → out). */
 
 let signedInLive = false;
+let _isOwner = false;
+export const isOwner = (): boolean => _isOwner;
 export const signedIn = (): boolean => !isLive || signedInLive;
 
 let syncError: (message: string) => void = () => {};
@@ -157,10 +164,23 @@ export async function loadFromBackend(): Promise<void> {
   db.attendance = b.attendance;
   db.logs = b.logs.sort((x, y) => (x.timestamp < y.timestamp ? 1 : -1));
   db.payroll = b.payroll;
+  db.leaves = b.leaves || [];
+  if (b.availableMonths && b.availableMonths.length) db.availableMonths = b.availableMonths;
+  if (b.shiftTemplates) {
+    for (const st of b.shiftTemplates) {
+      if (st.code in SHIFTS) {
+        SHIFTS[st.code].start = st.start;
+        SHIFTS[st.code].end = st.end;
+        SHIFTS[st.code].hours = st.hours;
+      }
+    }
+  }
   serverId.clear();
   queues.clear();
   state.userId = u.id;
+  _isOwner = Boolean(b.isOwner || (u && u.role === "OWNER"));
   if (!BRANCHES.some((x) => x.id === state.branch)) state.branch = b.branch || BRANCHES[0]?.id || "";
+  setActiveBranch(state.branch);
   signedInLive = true;
 }
 
@@ -248,15 +268,35 @@ export function moveShift(fromEmp: string, fromDate: string, toEmp: string, toDa
   return setShift(toEmp, toDate, shift);
 }
 
-/** Copy the previous week's pattern into the shown week (only future days, only empty cells). */
+/** Copy the previous week's pattern into the shown week (only future days, only empty cells) via 1 batch request. */
 export function copyPreviousWeek(): number {
   let n = 0;
+  const batch: { employeeId: string; date: string; shift: ShiftCode | null }[] = [];
+  const rollbacks: { entry: ScheduleEntry; prevShift: ShiftCode | null }[] = [];
   for (const d of weekDays()) {
     if (d < today()) continue;
     for (const e of branchStaff()) {
       const prev = entryFor(e.id, addDays(d, -7));
-      if (prev && !entryFor(e.id, d)) { setShift(e.id, d, prev.shift); n++; }
+      if (prev && !entryFor(e.id, d)) {
+        const existing = entryFor(e.id, d);
+        const before = existing?.shift ?? null;
+        const newEnt: ScheduleEntry = { id: newId("sch"), employeeId: e.id, date: d, shift: prev.shift };
+        db.schedule.push(newEnt);
+        rollbacks.push({ entry: newEnt, prevShift: before });
+        batch.push({ employeeId: e.id, date: d, shift: prev.shift });
+        n++;
+      }
     }
+  }
+  if (batch.length > 0) {
+    push(
+      () => remote.batchSchedule(batch, state.branch),
+      () => {
+        for (const rb of rollbacks) {
+          db.schedule = db.schedule.filter((s) => s !== rb.entry);
+        }
+      }
+    );
   }
   return n;
 }
@@ -359,6 +399,86 @@ function restoreLocal(copy: AttendanceRecord): void {
 const snapshotOf = (a: AttendanceRecord): AttendanceRecord => ({ ...a, breaks: a.breaks.map((b) => ({ ...b })) });
 export const snapshot = (a: AttendanceRecord): AttendanceRecord => ({ ...a, breaks: a.breaks.map((b) => ({ ...b })) });
 
+export function editAttendanceRecord(
+  id: string,
+  data: { clockIn: string; clockOut: string | null; breaks: BreakPeriod[]; status: AttendanceRecord["status"]; reason: string }
+): AttendanceRecord | null {
+  const a = db.attendance.find((x) => x.id === id);
+  if (!a) return null;
+  const was = snapshotOf(a);
+  a.status = data.status;
+  a.clockIn = data.clockIn;
+  a.clockOut = data.clockOut || undefined;
+  a.breaks = data.breaks;
+  if (data.status === "COMPLETED" && data.clockIn && data.clockOut) {
+    const w = workedHours(a);
+    a.overtimeHours = Math.max(0, Math.round((w - NORMAL_DAY_HOURS) * 4) / 4);
+    a.overtimeMultiplier = overtimeMultiplier(a.shiftDate, data.clockOut);
+  } else {
+    a.overtimeHours = 0;
+  }
+  const late = data.clockIn ? Math.round((new Date(data.clockIn).getTime() - new Date(a.scheduledStart).getTime()) / 60_000) : 0;
+  a.lateMinutes = late > LATE_GRACE_MIN ? late : 0;
+  a.loggedBy = state.userId;
+  pushInOrder(shiftKey(a), () => remote.editAttendance(sid(a), {
+    clockIn: data.clockIn || null,
+    clockOut: data.clockOut || null,
+    breaks: data.breaks,
+    status: data.status,
+    reason: data.reason,
+  }), () => restoreLocal(was));
+  return a;
+}
+
+export function manualAttendanceRecord(
+  data: { employeeId: string; date: string; shift: ShiftCode; clockIn: string; clockOut: string | null; breaks: BreakPeriod[]; reason: string }
+): AttendanceRecord {
+  const e = employee(data.employeeId);
+  const tpl = SHIFTS[data.shift];
+  const fresh: AttendanceRecord = {
+    id: newId("att"), employeeId: data.employeeId, employeeName: e?.fullName ?? data.employeeId,
+    shiftDate: data.date, clockIn: data.clockIn, clockOut: data.clockOut || undefined,
+    overtimeHours: 0, status: data.clockOut ? "COMPLETED" : "CLOCKED_IN", shift: data.shift,
+    scheduledStart: at(data.date, tpl.start), scheduledEnd: at(data.date, tpl.end),
+    breaks: data.breaks, lateMinutes: 0, overtimeMultiplier: overtimeMultiplier(data.date, data.clockOut || undefined),
+    loggedBy: state.userId,
+  };
+  if (data.clockOut) {
+    const w = workedHours(fresh);
+    fresh.overtimeHours = Math.max(0, Math.round((w - NORMAL_DAY_HOURS) * 4) / 4);
+  }
+  const late = Math.round((new Date(data.clockIn).getTime() - new Date(fresh.scheduledStart).getTime()) / 60_000);
+  fresh.lateMinutes = late > LATE_GRACE_MIN ? late : 0;
+  db.attendance.push(fresh);
+  pushInOrder(shiftKey(fresh), () => remote.manualAttendance({
+    employeeId: data.employeeId, date: data.date, shift: data.shift,
+    clockIn: data.clockIn, clockOut: data.clockOut, breaks: data.breaks,
+    reason: data.reason, branchId: e?.branchId ?? state.branch,
+  }), () => { db.attendance = db.attendance.filter((x) => x !== fresh); }, (r) => { serverId.set(fresh.id, r.id); });
+  return fresh;
+}
+
+export function unscheduledAttendanceRecord(employeeId: string, shift: ShiftCode): AttendanceRecord {
+  const e = employee(employeeId);
+  const tpl = SHIFTS[shift];
+  const day = today();
+  const nowIso = new Date().toISOString();
+  const fresh: AttendanceRecord = {
+    id: newId("att"), employeeId, employeeName: e?.fullName ?? employeeId,
+    shiftDate: day, clockIn: nowIso, overtimeHours: 0, status: "CLOCKED_IN",
+    shift, scheduledStart: at(day, tpl.start), scheduledEnd: at(day, tpl.end),
+    breaks: [], lateMinutes: 0, overtimeMultiplier: overtimeMultiplier(day),
+    loggedBy: state.userId,
+  };
+  const late = Math.round((new Date(nowIso).getTime() - new Date(fresh.scheduledStart).getTime()) / 60_000);
+  fresh.lateMinutes = late > LATE_GRACE_MIN ? late : 0;
+  db.attendance.push(fresh);
+  pushInOrder(shiftKey(fresh), () => remote.unscheduledClockIn({
+    employeeId, shift, branchId: e?.branchId ?? state.branch,
+  }), () => { db.attendance = db.attendance.filter((x) => x !== fresh); }, (r) => { serverId.set(fresh.id, r.id); });
+  return fresh;
+}
+
 /* ---------- payroll ---------- */
 
 export function monthRange(month: string): [string, string] {
@@ -384,19 +504,60 @@ export function payslip(e: EmployeeProfile, month: string): Payslip {
   // salaried staff are paid from their hire date; nothing before it
   const startDay = e.hireDate > from ? parseDay(e.hireDate).getDate() : 1;
   const employedDays = e.hireDate > to ? 0 : Math.max(0, daysSoFar - startDay + 1);
+
+  // Leave integration
+  const appLeaves = db.leaves.filter((l) => l.employeeId === e.id && l.status === "APPROVED" && l.startDate <= to && l.endDate >= from);
+  let paidLeaveDays = 0, unpaidLeaveDays = 0;
+  for (const lv of appLeaves) {
+    const stDay = lv.startDate < from ? from : lv.startDate;
+    const enDay = lv.endDate > to ? to : lv.endDate;
+    if (enDay >= stDay) {
+      const cnt = Math.round((parseDay(enDay).getTime() - parseDay(stDay).getTime()) / (86400 * 1000)) + 1;
+      if (lv.isPaid) paidLeaveDays += cnt;
+      else unpaidLeaveDays += cnt;
+    }
+  }
+
   const basePay = e.payType === "MONTHLY"
-    ? (e.monthlySalary ?? e.hourlyRate * MONTH_HOURS) * (prorated || startDay > 1 ? employedDays / daysInMonth : 1)
-    : regular * e.hourlyRate;
+    ? (e.monthlySalary ?? e.hourlyRate * MONTH_HOURS) * ((prorated || startDay > 1 || unpaidLeaveDays > 0) ? Math.max(0, employedDays - unpaidLeaveDays) / daysInMonth : 1)
+    : (regular + paidLeaveDays * NORMAL_DAY_HOURS) * e.hourlyRate;
   const grossTaxable = basePay + otPay;
   // PAYE is a monthly scale: month-to-date figures are scaled to a full month, taxed, and scaled back
   const scale = prorated ? daysInMonth / daysSoFar : 1;
   const tax = incomeTax(grossTaxable * scale) / scale;
   const pensionEmployee = basePay * PENSION_EMPLOYEE;
   return {
-    employeeId: e.id, regularHours: round2(regular), overtimeHours: round2(ot), basePay: round2(basePay), overtimePay: round2(otPay),
+    employeeId: e.id, regularHours: round2(regular + paidLeaveDays * NORMAL_DAY_HOURS), overtimeHours: round2(ot), basePay: round2(basePay), overtimePay: round2(otPay),
     grossTaxable: round2(grossTaxable), incomeTax: round2(tax), pensionEmployee: round2(pensionEmployee), pensionEmployer: round2(basePay * PENSION_EMPLOYER),
     netPay: round2(grossTaxable - tax - pensionEmployee), prorated,
   };
+}
+
+const frozenSlipsCache = new Map<string, FrozenPayrollResponse["payslips"]>();
+
+export function getFrozenSlips(month: string): FrozenPayrollResponse["payslips"] | undefined {
+  return frozenSlipsCache.get(`${state.branch}|${month}`);
+}
+
+export async function fetchFrozenSlips(month: string): Promise<FrozenPayrollResponse["payslips"]> {
+  const key = `${state.branch}|${month}`;
+  if (frozenSlipsCache.has(key)) return frozenSlipsCache.get(key)!;
+  try {
+    const res = await remote.getFrozenPayslips(month, state.branch);
+    if (res && res.payslips) {
+      frozenSlipsCache.set(key, res.payslips);
+      return res.payslips;
+    }
+  } catch { /* fallback to live calculation */ }
+  return [];
+}
+
+export function availableMonthsList(): string[] {
+  if (db.availableMonths && db.availableMonths.length) return db.availableMonths;
+  const cur = today().slice(0, 7);
+  const [y, m] = cur.split("-").map(Number);
+  const prev = dayOf(new Date(y, m - 2, 1)).slice(0, 7);
+  return [cur, prev];
 }
 
 /** The month's payroll run: per branch in live mode (a company-wide run covers every branch). */
@@ -414,6 +575,7 @@ export function approvePayroll(month: string): void {
   run.status = "APPROVED";
   run.approvedBy = state.userId;
   run.approvedAt = new Date().toISOString();
+  frozenSlipsCache.delete(`${state.branch}|${month}`);
   push(() => remote.approvePayroll(month, run.branchId), () => { resetObj(run, was); });
 }
 
@@ -423,6 +585,7 @@ export function reopenPayroll(month: string): void {
   run.status = "DRAFT";
   delete run.approvedBy;
   delete run.approvedAt;
+  frozenSlipsCache.delete(`${state.branch}|${month}`);
   push(() => remote.reopenPayroll(month, run.branchId), () => { resetObj(run, was); });
 }
 

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
 from typing import Literal
 
 from fastapi import APIRouter
@@ -27,6 +28,7 @@ class EmployeeIn(BaseModel):
     hourlyRate: float = 0
     monthlySalary: float | None = None
     pin: str | None = None
+    status: Literal["ACTIVE", "INACTIVE"] | None = None
 
 
 class ScheduleIn(BaseModel):
@@ -193,6 +195,24 @@ def edit_employee(uid: str, body: EmployeeIn, p: Principal = Depends(require("hr
                 raise s.Forbidden("only the Owner can change a System Admin's or Owner's role")
         db.update("app_user", {"id": uid}, {"full_name": body.fullName, "role_code": body.role, "phone": body.phone, "email": body.email,
                                             "home_branch_id": body.branchId})
+        if body.pin:
+            db.update("app_user", {"id": uid}, {"pin_hash": hash_secret(body.pin), "failed_logins": 0, "locked_until": None})
+        if body.status is not None:
+            active = body.status == "ACTIVE"
+            if bool(u["is_active"]) != active:
+                if uid == p.actor.user_id:
+                    raise s.ServiceError("you can't deactivate yourself")
+                if u["role_code"] in TRUSTED and p.actor.role != "OWNER":
+                    raise s.Forbidden("only the Owner can deactivate a System Admin or Owner")
+                db.update("app_user", {"id": uid}, {"is_active": active})
+                if db.scalar("SELECT 1 FROM employee WHERE user_id = ?", (uid,)):
+                    db.update("employee", {"user_id": uid}, {"status": body.status, "termination_date": None if active else s.business_date()})
+                if not active:
+                    db.execute("UPDATE schedule_entry SET status = 'CANCELLED' WHERE employee_id = ? AND work_date > ? AND status <> 'CANCELLED'",
+                               (uid, s.business_date()))
+                    db.execute("UPDATE auth_session SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL", (now_iso(), uid))
+                s.audit(db, p.actor, "HR", f"employee.{'reactivate' if active else 'deactivate'}", "employee", uid, "{name} {status}",
+                        {"name": u["full_name"], "status": body.status})
         pay = {"hire_date": body.hireDate, "pay_type": body.payType, "hourly_rate": body.hourlyRate,
                "monthly_salary": body.monthlySalary if body.payType == "MONTHLY" else None}
         if db.scalar("SELECT 1 FROM employee WHERE user_id = ?", (uid,)):
@@ -228,6 +248,24 @@ def set_status(uid: str, body: StatusIn, p: Principal = Depends(require("hr.staf
         return {"id": uid, "status": body.status}
 
 
+def _ensure_employee(db: Db, user_id: str, org_id: str) -> None:
+    if not db.scalar("SELECT 1 FROM employee WHERE user_id = ?", (user_id,)):
+        u = db.one("SELECT * FROM app_user WHERE id = ? AND org_id = ?", (user_id, org_id))
+        if not u:
+            return
+        code = u.get("staff_code") or f"EMP-{user_id}"
+        role = u.get("role_code") or ""
+        hourly = role in ("SALES_STAFF", "KITCHEN_STAFF", "WAITER")
+        db.insert("employee", {
+            "user_id": user_id, "org_id": org_id, "employee_no": code,
+            "hire_date": str(u.get("created_at") or s.business_date())[:10],
+            "pay_type": "HOURLY" if hourly else "MONTHLY",
+            "hourly_rate": Decimal("40.0") if hourly else Decimal("96.15"),
+            "monthly_salary": None if hourly else Decimal("20000.0"),
+            "status": "ACTIVE" if u.get("is_active") else "INACTIVE",
+        })
+
+
 class ShiftSet(BaseModel):
     employeeId: str
     date: str
@@ -241,6 +279,7 @@ def set_shift(body: ShiftSet, p: Principal = Depends(require("hr.schedule_manage
     if body.date < s.business_date():
         raise s.ServiceError("past days are locked")
     with db.tx():
+        _ensure_employee(db, body.employeeId, p.actor.org_id)
         u = s._get(db, "app_user", body.employeeId, p.actor.org_id)
         branch = body.branchId or u["home_branch_id"] or branch_of(p)
         rows = db.all("SELECT * FROM schedule_entry WHERE employee_id = ? AND work_date = ?", (body.employeeId, body.date))
@@ -259,6 +298,48 @@ def set_shift(body: ShiftSet, p: Principal = Depends(require("hr.schedule_manage
         s.audit(db, p.actor, "HR", "schedule_entry.set", "schedule_entry", keep["id"] if keep else None,
                 "{name}: {shift} on {date}", {"name": u["full_name"], "shift": body.shift or "off", "date": body.date}, branch_id=branch)
         return db.one("SELECT * FROM schedule_entry WHERE id = ?", (keep["id"],)) if keep else {"employeeId": body.employeeId, "date": body.date, "shift": None}
+
+
+class ScheduleEntryItem(BaseModel):
+    employeeId: str
+    date: str
+    shift: Literal["MORNING", "DAY", "EVENING"] | None = None
+
+
+class BatchScheduleIn(BaseModel):
+    entries: list[ScheduleEntryItem]
+    branchId: str | None = None
+
+
+@router.put("/schedule/batch")
+def batch_set_schedule(body: BatchScheduleIn, p: Principal = Depends(require("hr.schedule_manage")), db: Db = Depends(get_db)):
+    b_date = s.business_date()
+    with db.tx():
+        branch = body.branchId or branch_of(p)
+        updated = []
+        for item in body.entries:
+            if item.date < b_date:
+                continue
+            _ensure_employee(db, item.employeeId, p.actor.org_id)
+            rows = db.all("SELECT * FROM schedule_entry WHERE employee_id = ? AND work_date = ?", (item.employeeId, item.date))
+            keep = None
+            if item.shift:
+                keep = next((r for r in rows if r["shift_code"] == item.shift), None) or next((r for r in rows if r["status"] != "CANCELLED"), None)
+                if keep:
+                    db.update("schedule_entry", {"id": keep["id"]}, {"shift_code": item.shift, "status": "PUBLISHED", "branch_id": branch})
+                else:
+                    sid = new_id("sch")
+                    db.insert("schedule_entry", {"id": sid, "org_id": p.actor.org_id, "branch_id": branch, "employee_id": item.employeeId,
+                                                 "work_date": item.date, "shift_code": item.shift, "status": "PUBLISHED", "created_by": p.actor.user_id})
+                    keep = {"id": sid}
+            for r in rows:
+                if (not keep or r["id"] != keep["id"]) and r["status"] != "CANCELLED":
+                    db.update("schedule_entry", {"id": r["id"]}, {"status": "CANCELLED"})
+            if keep:
+                updated.append(keep["id"])
+        s.audit(db, p.actor, "HR", "schedule_entry.batch_set", "schedule_entry", None,
+                "Batch updated {count} schedule entries", {"count": len(body.entries)}, branch_id=branch)
+        return {"count": len(body.entries), "updated": updated}
 
 
 def _window(db: Db, org: str, day: str, code: str) -> tuple[str, str]:
@@ -341,6 +422,187 @@ def restore_attendance(body: RestoreIn, p: Principal = Depends(require("hr.atten
         return {"status": body.status}
 
 
+def _format_attendance(db: Db, aid: str) -> dict:
+    a = db.one("SELECT * FROM attendance_record WHERE id = ?", (aid,))
+    u = db.one("SELECT full_name FROM app_user WHERE id = ?", (a["employee_id"],))
+    b_rows = db.all("SELECT * FROM attendance_break WHERE attendance_id = ? ORDER BY start_at", (aid,))
+    breaks = [{"start": s._iso(b["start_at"]), **({"end": s._iso(b["end_at"])} if b["end_at"] else {})} for b in b_rows]
+    d = str(a["work_date"])[:10]
+    return {
+        "id": a["id"], "employeeId": a["employee_id"], "employeeName": u["full_name"] if u else a["employee_id"],
+        "shiftDate": d, "clockIn": s._iso(a["clock_in"]) if a["clock_in"] else "",
+        **({"clockOut": s._iso(a["clock_out"])} if a["clock_out"] else {}),
+        "overtimeHours": float(a["overtime_hours"] or 0), "status": a["status"], "shift": a["shift_code"],
+        "scheduledStart": s._iso(a["scheduled_start"]), "scheduledEnd": s._iso(a["scheduled_end"]),
+        "breaks": breaks, "lateMinutes": int(a["late_minutes"] or 0),
+        "overtimeMultiplier": float(a["overtime_multiplier"] or 1.5),
+        "loggedBy": a["logged_by"] or ""
+    }
+
+
+class AttendanceEditIn(BaseModel):
+    clockIn: str | None = None
+    clockOut: str | None = None
+    breaks: list[BreakOut] = []
+    status: Literal["SCHEDULED", "CLOCKED_IN", "COMPLETED", "ABSENT"]
+    reason: str
+
+
+class ManualAttendanceIn(BaseModel):
+    employeeId: str
+    branchId: str | None = None
+    date: str
+    shift: Literal["MORNING", "DAY", "EVENING"]
+    clockIn: str
+    clockOut: str | None = None
+    breaks: list[BreakOut] = []
+    reason: str
+
+
+class UnscheduledIn(BaseModel):
+    employeeId: str
+    shift: Literal["MORNING", "DAY", "EVENING"]
+    branchId: str | None = None
+
+
+@router.put("/attendance/{aid}")
+def edit_attendance(aid: str, body: AttendanceEditIn, p: Principal = Depends(require("hr.attendance_manage")), db: Db = Depends(get_db)):
+    if not body.reason.strip():
+        raise s.Invalid("reason is required for attendance correction")
+    with db.tx():
+        rec = s._get(db, "attendance_record", aid, p.actor.org_id)
+        u = s._get(db, "app_user", rec["employee_id"], p.actor.org_id)
+        if body.status == "ABSENT":
+            db.update("attendance_record", {"id": aid}, {
+                "status": "ABSENT", "clock_in": None, "clock_out": None,
+                "late_minutes": 0, "overtime_hours": Decimal("0"), "overtime_multiplier": Decimal("1.5"),
+                "logged_by": p.actor.user_id
+            })
+            db.execute("DELETE FROM attendance_break WHERE attendance_id = ?", (aid,))
+        elif body.status == "SCHEDULED":
+            db.update("attendance_record", {"id": aid}, {
+                "status": "SCHEDULED", "clock_in": None, "clock_out": None,
+                "late_minutes": 0, "overtime_hours": Decimal("0"), "overtime_multiplier": Decimal("1.5"),
+                "logged_by": p.actor.user_id
+            })
+            db.execute("DELETE FROM attendance_break WHERE attendance_id = ?", (aid,))
+        else:
+            if not body.clockIn:
+                raise s.Invalid("clockIn is required when status is CLOCKED_IN or COMPLETED")
+            breaks_dicts = [{"start": b.start, "end": b.end} for b in body.breaks]
+            metrics = s.compute_attendance_metrics(
+                rec["scheduled_start"], str(rec["work_date"])[:10], body.clockIn,
+                body.clockOut if body.status == "COMPLETED" else None, breaks_dicts
+            )
+            db.update("attendance_record", {"id": aid}, {
+                "status": body.status,
+                "clock_in": body.clockIn,
+                "clock_out": body.clockOut if body.status == "COMPLETED" else None,
+                "late_minutes": metrics["late_minutes"],
+                "overtime_hours": metrics["overtime_hours"],
+                "overtime_multiplier": metrics["overtime_multiplier"],
+                "logged_by": p.actor.user_id,
+            })
+            db.execute("DELETE FROM attendance_break WHERE attendance_id = ?", (aid,))
+            for b in body.breaks:
+                db.insert("attendance_break", {
+                    "id": new_id("brk"), "attendance_id": aid,
+                    "start_at": b.start, "end_at": b.end
+                })
+        s.audit(db, p.actor, "HR", "attendance.edit", "attendance_record", aid,
+                "Attendance edited for {name}: {reason}",
+                {"name": u["full_name"], "reason": body.reason, "status": body.status},
+                branch_id=rec["branch_id"])
+        return _format_attendance(db, aid)
+
+
+@router.post("/attendance/manual", status_code=201)
+def manual_attendance(body: ManualAttendanceIn, p: Principal = Depends(require("hr.attendance_manage")), db: Db = Depends(get_db)):
+    if not body.reason.strip():
+        raise s.Invalid("reason is required")
+    with db.tx():
+        _ensure_employee(db, body.employeeId, p.actor.org_id)
+        u = s._get(db, "app_user", body.employeeId, p.actor.org_id)
+        branch = body.branchId or u["home_branch_id"] or branch_of(p)
+        st, en = _window(db, p.actor.org_id, body.date, body.shift)
+        breaks_dicts = [{"start": b.start, "end": b.end} for b in body.breaks]
+        metrics = s.compute_attendance_metrics(st, body.date, body.clockIn, body.clockOut, breaks_dicts)
+        status = "COMPLETED" if body.clockOut else "CLOCKED_IN"
+        rec = db.one("SELECT id FROM attendance_record WHERE employee_id = ? AND work_date = ? AND shift_code = ?",
+                     (body.employeeId, body.date, body.shift))
+        if rec:
+            aid = rec["id"]
+            db.update("attendance_record", {"id": aid}, {
+                "branch_id": branch, "status": status, "clock_in": body.clockIn, "clock_out": body.clockOut,
+                "late_minutes": metrics["late_minutes"], "overtime_hours": metrics["overtime_hours"],
+                "overtime_multiplier": metrics["overtime_multiplier"], "clock_method": "MANAGER",
+                "logged_by": p.actor.user_id
+            })
+            db.execute("DELETE FROM attendance_break WHERE attendance_id = ?", (aid,))
+        else:
+            entry = db.scalar("SELECT id FROM schedule_entry WHERE employee_id = ? AND work_date = ? AND shift_code = ? AND status <> 'CANCELLED'",
+                              (body.employeeId, body.date, body.shift))
+            aid = new_id("att")
+            db.insert("attendance_record", {
+                "id": aid, "org_id": p.actor.org_id, "branch_id": branch, "employee_id": body.employeeId,
+                "schedule_entry_id": entry, "work_date": body.date, "shift_code": body.shift,
+                "scheduled_start": st, "scheduled_end": en, "clock_in": body.clockIn, "clock_out": body.clockOut,
+                "status": status, "late_minutes": metrics["late_minutes"], "overtime_hours": metrics["overtime_hours"],
+                "overtime_multiplier": metrics["overtime_multiplier"], "clock_method": "MANAGER", "logged_by": p.actor.user_id
+            })
+        for b in body.breaks:
+            db.insert("attendance_break", {
+                "id": new_id("brk"), "attendance_id": aid, "start_at": b.start, "end_at": b.end
+            })
+        s.audit(db, p.actor, "HR", "attendance.manual", "attendance_record", aid,
+                "Manual attendance logged for {name}: {reason}",
+                {"name": u["full_name"], "reason": body.reason, "date": body.date, "shift": body.shift},
+                branch_id=branch)
+        return _format_attendance(db, aid)
+
+
+@router.post("/attendance/unscheduled", status_code=201)
+def unscheduled_clock_in(body: UnscheduledIn, p: Principal = Depends(require("hr.attendance_manage")), db: Db = Depends(get_db)):
+    with db.tx():
+        _ensure_employee(db, body.employeeId, p.actor.org_id)
+        today = s.business_date()
+        u = s._get(db, "app_user", body.employeeId, p.actor.org_id)
+        if not u["is_active"]:
+            raise s.Invalid("not an active employee")
+        branch = body.branchId or u["home_branch_id"] or branch_of(p)
+        st, en = _window(db, p.actor.org_id, today, body.shift)
+        now_dt = datetime.now(timezone.utc)
+        now_str = now_dt.isoformat()
+        rec = db.one("SELECT * FROM attendance_record WHERE employee_id = ? AND work_date = ? AND shift_code = ?",
+                     (body.employeeId, today, body.shift))
+        if rec and rec["status"] in ("CLOCKED_IN", "COMPLETED"):
+            raise s.Conflict("already clocked in for this shift today")
+        late_min = max(0, int((now_dt - s._dt(st)).total_seconds() // 60))
+        late_minutes = late_min if late_min > s.LATE_GRACE_MIN else 0
+        is_sunday = date.fromisoformat(today).weekday() == 6
+        mult = Decimal("2.0") if is_sunday else Decimal("1.5")
+        if rec:
+            aid = rec["id"]
+            db.update("attendance_record", {"id": aid}, {
+                "branch_id": branch, "status": "CLOCKED_IN", "clock_in": now_str,
+                "late_minutes": late_minutes, "overtime_hours": Decimal("0"), "overtime_multiplier": mult,
+                "clock_method": "MANAGER", "logged_by": p.actor.user_id
+            })
+        else:
+            aid = new_id("att")
+            db.insert("attendance_record", {
+                "id": aid, "org_id": p.actor.org_id, "branch_id": branch, "employee_id": body.employeeId,
+                "schedule_entry_id": None, "work_date": today, "shift_code": body.shift,
+                "scheduled_start": st, "scheduled_end": en, "clock_in": now_str,
+                "status": "CLOCKED_IN", "late_minutes": late_minutes, "overtime_hours": Decimal("0"),
+                "overtime_multiplier": mult, "clock_method": "MANAGER", "logged_by": p.actor.user_id
+            })
+        s.audit(db, p.actor, "HR", "attendance.unscheduled", "attendance_record", aid,
+                "Unscheduled clock-in for {name} ({shift})",
+                {"name": u["full_name"], "shift": body.shift}, branch_id=branch)
+        return _format_attendance(db, aid)
+
+
 def _run(db: Db, org: str, month: str, branch: str | None) -> dict | None:
     return db.one("SELECT * FROM payroll_run WHERE org_id = ? AND period_month = ? AND coalesce(branch_id, '-') = ? AND status <> 'VOID'",
                   (org, f"{month[:7]}-01", branch or "-"))
@@ -370,6 +632,47 @@ def reopen_month(month: str, branch: str | None = None, p: Principal = Depends(r
         return db.one("SELECT * FROM payroll_run WHERE id = ?", (r["id"],))
 
 
+@router.get("/payroll/{month}/payslips")
+def frozen_payslips(month: str, branch: str | None = None, p: Principal = Depends(require("hr.view")), db: Db = Depends(get_db)):
+    r = _run(db, p.actor.org_id, month, branch)
+    if not r:
+        return {"month": month[:7], "status": "DRAFT", "payslips": []}
+    rows = db.all("""
+        SELECT p.*, u.full_name, u.role_code, e.employee_no, e.pay_type, e.hourly_rate, e.monthly_salary
+        FROM payslip p
+        JOIN app_user u ON u.id = p.employee_id
+        LEFT JOIN employee e ON e.user_id = p.employee_id
+        WHERE p.payroll_run_id = ?
+        ORDER BY u.full_name
+    """, (r["id"],))
+    return {
+        "month": str(r["period_month"])[:7],
+        "status": r["status"],
+        "runId": r["id"],
+        "branchId": r["branch_id"],
+        "paid": r["status"] == "PAID",
+        "payslips": [{
+            "employeeId": ps["employee_id"],
+            "fullName": ps["full_name"],
+            "role": ps["role_code"],
+            "staffNo": ps["employee_no"] or "",
+            "payType": ps["pay_type"] or "HOURLY",
+            "hourlyRate": float(ps["hourly_rate"] or 0),
+            "monthlySalary": float(ps["monthly_salary"]) if ps["monthly_salary"] is not None else None,
+            "regularHours": float(ps["regular_hours"] or 0),
+            "overtimeHours": float(ps["overtime_hours"] or 0),
+            "basePay": float(ps["base_pay"] or 0),
+            "overtimePay": float(ps["overtime_pay"] or 0),
+            "grossTaxable": float(ps["gross_taxable"] or 0),
+            "incomeTax": float(ps["income_tax"] or 0),
+            "pensionEmployee": float(ps["pension_employee"] or 0),
+            "pensionEmployer": float(ps["pension_employer"] or 0),
+            "netPay": float(ps["net_pay"] or 0),
+            "prorated": bool(ps["prorated"]),
+        } for ps in rows]
+    }
+
+
 @router.delete("/performance-logs/{lid}")
 def delete_log(lid: str, p: Principal = Depends(require("hr.performance_log")), db: Db = Depends(get_db)):
     with db.tx():
@@ -377,6 +680,101 @@ def delete_log(lid: str, p: Principal = Depends(require("hr.performance_log")), 
         db.update("performance_log", {"id": lid}, {"deleted_at": now_iso()})
         s.audit(db, p.actor, "HR", "performance_log.delete", "performance_log", lid, "Log removed", {})
         return {"id": lid}
+
+
+# ---------- Leave & Time-Off Management ----------
+
+class LeaveRequestIn(BaseModel):
+    employeeId: str
+    leaveType: Literal["ANNUAL", "SICK", "MATERNITY_PATERNITY", "BEREAVEMENT", "UNPAID"]
+    startDate: str
+    endDate: str
+    days: float | None = None
+    note: str | None = None
+    branchId: str | None = None
+
+
+class LeaveDecisionIn(BaseModel):
+    approve: bool
+    note: str | None = None
+
+
+@router.get("/leaves")
+def list_leaves(branch: str | None = None, p: Principal = Depends(require("hr.view")), db: Db = Depends(get_db)):
+    org = p.actor.org_id
+    iso = s._iso
+    rows = db.all("""SELECT l.*, u.full_name as emp_name FROM leave_request l
+                     JOIN app_user u ON u.id = l.employee_id
+                     WHERE l.org_id = ? AND (CAST(? AS text) IS NULL OR l.branch_id = ?)
+                     ORDER BY l.start_date DESC""", (org, branch, branch))
+    return [{
+        "id": r["id"], "employeeId": r["employee_id"], "employeeName": r["emp_name"],
+        "branchId": r["branch_id"], "leaveType": r["leave_type"],
+        "startDate": str(r["start_date"])[:10], "endDate": str(r["end_date"])[:10],
+        "days": float(r["days"]), "isPaid": bool(r["is_paid"]), "status": r["status"],
+        "note": r["note"] or "", "requestedBy": r["requested_by"], "decidedBy": r["decided_by"] or "",
+        "decidedAt": iso(r["decided_at"]) if r["decided_at"] else "",
+        "createdAt": iso(r["created_at"])
+    } for r in rows]
+
+
+@router.post("/leaves", status_code=201)
+def request_leave(body: LeaveRequestIn, p: Principal = Depends(require("hr.staff_manage")), db: Db = Depends(get_db)):
+    if body.startDate > body.endDate:
+        raise s.Invalid("start date must be before or on end date")
+    with db.tx():
+        _ensure_employee(db, body.employeeId, p.actor.org_id)
+        u = s._get(db, "app_user", body.employeeId, p.actor.org_id)
+        branch = body.branchId or u["home_branch_id"] or branch_of(p)
+        d1 = date.fromisoformat(body.startDate)
+        d2 = date.fromisoformat(body.endDate)
+        calc_days = float(body.days) if body.days is not None and body.days > 0 else float((d2 - d1).days + 1)
+        is_paid = body.leaveType != "UNPAID"
+        lid = new_id("lv")
+        db.insert("leave_request", {
+            "id": lid, "org_id": p.actor.org_id, "branch_id": branch, "employee_id": body.employeeId,
+            "leave_type": body.leaveType, "start_date": body.startDate, "end_date": body.endDate,
+            "days": Decimal(str(calc_days)), "is_paid": is_paid, "status": "PENDING",
+            "note": body.note or None, "requested_by": p.actor.user_id, "created_at": now_iso()
+        })
+        s.audit(db, p.actor, "HR", "leave.request", "leave_request", lid,
+                "Leave requested for {name} ({type}, {days} days)",
+                {"name": u["full_name"], "type": body.leaveType, "days": calc_days}, branch_id=branch)
+        return {
+            "id": lid, "employeeId": body.employeeId, "employeeName": u["full_name"],
+            "branchId": branch, "leaveType": body.leaveType,
+            "startDate": body.startDate, "endDate": body.endDate, "days": calc_days,
+            "isPaid": is_paid, "status": "PENDING", "note": body.note or "",
+            "requestedBy": p.actor.user_id, "createdAt": now_iso()
+        }
+
+
+@router.post("/leaves/{lid}/decision")
+def decide_leave(lid: str, body: LeaveDecisionIn, p: Principal = Depends(require("hr.staff_manage")), db: Db = Depends(get_db)):
+    with db.tx():
+        lv = s._get(db, "leave_request", lid, p.actor.org_id)
+        if lv["status"] != "PENDING":
+            raise s.Conflict("leave request is already decided")
+        new_status = "APPROVED" if body.approve else "REJECTED"
+        now_ts = now_iso()
+        db.update("leave_request", {"id": lid}, {
+            "status": new_status, "decided_by": p.actor.user_id, "decided_at": now_ts
+        })
+        if body.approve:
+            db.execute("""UPDATE schedule_entry SET status = 'CANCELLED'
+                          WHERE employee_id = ? AND work_date >= ? AND work_date <= ? AND status <> 'CANCELLED'""",
+                       (lv["employee_id"], lv["start_date"], lv["end_date"]))
+        u = s._get(db, "app_user", lv["employee_id"], p.actor.org_id)
+        s.audit(db, p.actor, "HR", f"leave.{new_status.lower()}", "leave_request", lid,
+                "Leave {status} for {name}", {"name": u["full_name"], "status": new_status},
+                branch_id=lv["branch_id"])
+        return {
+            "id": lid, "employeeId": lv["employee_id"], "employeeName": u["full_name"],
+            "branchId": lv["branch_id"], "leaveType": lv["leave_type"],
+            "startDate": str(lv["start_date"])[:10], "endDate": str(lv["end_date"])[:10],
+            "days": float(lv["days"]), "isPaid": bool(lv["is_paid"]), "status": new_status,
+            "decidedBy": p.actor.user_id, "decidedAt": now_ts
+        }
 
 
 # ---------- one call that fills the HR app (same shapes as HR-main types.ts) ----------
@@ -423,9 +821,9 @@ def hr_bootstrap(p: Principal = Depends(require("hr.view")), db: Db = Depends(ge
         if r["date"] == today and (r["employeeId"], today, r["shift"]) not in seen:
             st, en = _window(db, org, today, r["shift"])
             attendance.append({"id": f"sched-{r['id']}", "employeeId": r["employeeId"], "employeeName": names.get(r["employeeId"], ""),
-                               "shiftDate": today, "clockIn": "", "overtimeHours": 0, "status": "SCHEDULED", "shift": r["shift"],
-                               "scheduledStart": st, "scheduledEnd": en, "breaks": [], "lateMinutes": 0,
-                               "overtimeMultiplier": 2.0 if sunday else 1.5, "loggedBy": ""})
+                                "shiftDate": today, "clockIn": "", "overtimeHours": 0, "status": "SCHEDULED", "shift": r["shift"],
+                                "scheduledStart": st, "scheduledEnd": en, "breaks": [], "lateMinutes": 0,
+                                "overtimeMultiplier": 2.0 if sunday else 1.5, "loggedBy": ""})
     logs = [{"id": l["id"], "employeeId": l["employee_id"], "type": l["log_type"], **({"rating": int(l["rating"])} if l["rating"] is not None else {}),
              "severity": l["severity"] or "LOW", "note": l["note"] or "", "source": "MANAGER_MODULE" if l["source"] == "MANAGER_MODULE" else "HR",
              **({"reference": l["ref_id"]} if l["ref_type"] == "external" and l["ref_id"] else {}), "loggedBy": l["logged_by"] or "",
@@ -436,5 +834,56 @@ def hr_bootstrap(p: Principal = Depends(require("hr.view")), db: Db = Depends(ge
                 **({"approvedBy": r["approved_by"], "approvedAt": iso(r["approved_at"])} if r["approved_by"] else {})}
                for r in db.all("SELECT * FROM payroll_run WHERE org_id = ? AND status <> 'VOID'", (org,))]
     my_branch = p.actor.branch_id or next((e["branchId"] for e in employees if e["id"] == p.actor.user_id), None) or (branches[0]["id"] if branches else "")
-    return {"role": p.actor.role if p.actor.role in HR_ROLE_OK else None, "branch": my_branch, "branches": branches, "employees": employees,
-            "schedule": schedule, "attendance": attendance, "logs": logs, "payroll": payroll}
+    cur_month = s.business_date()[:7]
+    db_months = set()
+    for row in db.all("SELECT DISTINCT strftime('%Y-%m', period_month) as m FROM payroll_run WHERE org_id = ?" if db.dialect == "sqlite" else
+                      "SELECT DISTINCT to_char(period_month, 'YYYY-MM') as m FROM payroll_run WHERE org_id = ?", (org,)):
+        if row["m"]:
+            db_months.add(str(row["m"])[:7])
+    for row in db.all("SELECT DISTINCT strftime('%Y-%m', work_date) as m FROM attendance_record WHERE org_id = ?" if db.dialect == "sqlite" else
+                      "SELECT DISTINCT to_char(work_date, 'YYYY-MM') as m FROM attendance_record WHERE org_id = ?", (org,)):
+        if row["m"]:
+            db_months.add(str(row["m"])[:7])
+    db_months.add(cur_month)
+    prev_m = (date.fromisoformat(f"{cur_month}-01") - timedelta(days=1)).strftime("%Y-%m")
+    db_months.add(prev_m)
+    available_months = sorted(list(db_months), reverse=True)
+
+    shift_templates = []
+    for st in db.all("SELECT * FROM shift_template WHERE org_id = ? AND branch_id IS NULL ORDER BY start_time", (org,)):
+        s_time = str(st["start_time"])[:5]
+        e_time = str(st["end_time"])[:5]
+        sh = int(s_time[:2]) + int(s_time[3:5]) / 60.0
+        eh = int(e_time[:2]) + int(e_time[3:5]) / 60.0
+        dur = (eh - sh + 24) % 24 or 24
+        dur_worked = max(0.0, round(dur - 0.5, 1))
+        shift_templates.append({
+            "code": st["code"],
+            "start": s_time,
+            "end": e_time,
+            "hours": dur_worked,
+            "coverageTarget": st.get("coverage_target") or (3 if st["code"] == "MORNING" else 4 if st["code"] == "DAY" else 3)
+        })
+
+    leaves = [{
+        "id": lv["id"],
+        "employeeId": lv["employee_id"],
+        "employeeName": names.get(lv["employee_id"], lv["employee_id"]),
+        "branchId": lv["branch_id"],
+        "leaveType": lv["leave_type"],
+        "startDate": str(lv["start_date"])[:10],
+        "endDate": str(lv["end_date"])[:10],
+        "days": float(lv["days"]),
+        "isPaid": bool(lv["is_paid"]),
+        "status": lv["status"],
+        "note": lv["note"] or "",
+        "requestedBy": lv["requested_by"],
+        "decidedBy": lv["decided_by"] or "",
+        "decidedAt": iso(lv["decided_at"]) if lv["decided_at"] else "",
+        "createdAt": iso(lv["created_at"])
+    } for lv in db.all("SELECT * FROM leave_request WHERE org_id = ? ORDER BY start_date DESC", (org,))]
+
+    return {"role": p.actor.role if p.actor.role in HR_ROLE_OK else None, "isOwner": p.actor.role == "OWNER",
+            "branch": my_branch, "branches": branches, "employees": employees,
+            "schedule": schedule, "attendance": attendance, "logs": logs, "payroll": payroll,
+            "availableMonths": available_months, "shiftTemplates": shift_templates, "leaves": leaves}

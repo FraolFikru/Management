@@ -385,6 +385,50 @@ def starter_recipes(db: Db) -> None:
                 db.insert("recipe_component", {"menu_item_id": menu_id, "inventory_item_id": item_id, "quantity": qty, "unit_code": unit})
 
 
+def ensure_all_employees(db: Db) -> None:
+    """M13 Ensure all active app_user accounts have employee records so foreign keys in schedule and attendance hold."""
+    users = db.all("""SELECT u.id, u.org_id, u.staff_code, u.full_name, u.role_code, u.created_at, u.is_active
+                      FROM app_user u LEFT JOIN employee e ON e.user_id = u.id WHERE e.user_id IS NULL""")
+    for u in users:
+        code = u.get("staff_code") or f"EMP-{u['id']}"
+        role = u.get("role_code") or ""
+        hourly = role in ("SALES_STAFF", "KITCHEN_STAFF", "WAITER")
+        db.insert("employee", {
+            "user_id": u["id"],
+            "org_id": u["org_id"],
+            "employee_no": code,
+            "hire_date": str(u.get("created_at") or "2024-01-01")[:10],
+            "pay_type": "HOURLY" if hourly else "MONTHLY",
+            "hourly_rate": 40.0 if hourly else 96.15,
+            "monthly_salary": None if hourly else 20000.0,
+            "status": "ACTIVE" if u.get("is_active") else "INACTIVE",
+        })
+
+
+def leave_management(db: Db) -> None:
+    """M14 Leave & Time-Off Management table for statutory and unpaid leaves."""
+    pg = db.dialect == "postgres"
+    ts = "timestamptz NOT NULL DEFAULT now()" if pg else "TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))"
+    db.execute(f"""CREATE TABLE IF NOT EXISTS leave_request (
+        id           text PRIMARY KEY,
+        org_id       text NOT NULL REFERENCES organization(id),
+        branch_id    text NOT NULL,
+        employee_id  text NOT NULL REFERENCES app_user(id),
+        leave_type   text NOT NULL,   -- ANNUAL | SICK | MATERNITY_PATERNITY | BEREAVEMENT | UNPAID
+        start_date   {'date' if pg else 'TEXT'} NOT NULL,
+        end_date     {'date' if pg else 'TEXT'} NOT NULL,
+        days         numeric(5,1) NOT NULL,
+        is_paid      {'boolean' if pg else 'INTEGER'} NOT NULL DEFAULT true,
+        status       text NOT NULL DEFAULT 'PENDING',  -- PENDING | APPROVED | REJECTED
+        note         text,
+        requested_by text NOT NULL REFERENCES app_user(id),
+        decided_by   text REFERENCES app_user(id),
+        decided_at   {'timestamptz' if pg else 'TEXT'},
+        created_at   {ts}
+    )""")
+    db.execute("CREATE INDEX IF NOT EXISTS ix_leave_branch_dates ON leave_request (branch_id, start_date, end_date)")
+
+
 def migrate() -> None:
     db = Db.from_env()
     try:
@@ -402,6 +446,8 @@ def migrate() -> None:
             kitchen_usage(db)
             ingredient_catalogue(db)
             starter_recipes(db)
+            ensure_all_employees(db)
+            leave_management(db)
     except Exception:
         log.exception("seer: migration failed")
         raise

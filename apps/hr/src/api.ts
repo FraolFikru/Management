@@ -7,7 +7,7 @@
    VITE_API_URL empty → the built-in demo (nothing is saved).
    ========================================================= */
 
-import type { AttendanceRecord, EmployeeProfile, PayrollRun, PerformanceLog, ScheduleEntry, ShiftCode } from "./types";
+import type { AttendanceRecord, EmployeeProfile, LeaveRequest, LeaveType, PayrollRun, Payslip, PerformanceLog, ScheduleEntry, ShiftCode, ShiftTemplate } from "./types";
 import { wakeFetch } from "./wake";
 
 const BASE = ((import.meta.env ?? {}).VITE_API_URL ?? "").trim().replace(/\/$/, "");
@@ -32,6 +32,13 @@ function save(s: Session | null): void {
 
 export const sessionUser = (): SessionUser | null => session?.user ?? null;
 
+export function setActiveBranch(branchId: string): void {
+  if (session && session.user) {
+    session.user.branchId = branchId;
+    save(session);
+  }
+}
+
 async function raw(path: string, init: RequestInit = {}): Promise<Response> {
   const headers = new Headers(init.headers);
   headers.set("Content-Type", "application/json");
@@ -39,7 +46,14 @@ async function raw(path: string, init: RequestInit = {}): Promise<Response> {
     headers.set("Authorization", `Bearer ${session.accessToken}`);
     if (session.user.branchId) headers.set("X-Branch-Id", session.user.branchId);
   }
-  return fetch(`${BASE}${path}`, { ...init, headers });
+  try {
+    return await fetch(`${BASE}${path}`, { ...init, headers });
+  } catch (err) {
+    if (BASE.includes("localhost")) {
+      return await fetch(`${BASE.replace("localhost", "127.0.0.1")}${path}`, { ...init, headers });
+    }
+    throw err;
+  }
 }
 
 async function refresh(): Promise<boolean> {
@@ -89,6 +103,7 @@ export async function signOut(): Promise<void> {
 export interface Bootstrap {
   /** null = this account can't use the HR app */
   role: string | null;
+  isOwner?: boolean;
   /** the signed-in user's branch (shown first) */
   branch: string;
   branches: { id: string; name: string }[];
@@ -97,6 +112,18 @@ export interface Bootstrap {
   attendance: AttendanceRecord[];
   logs: PerformanceLog[];
   payroll: PayrollRun[];
+  availableMonths?: string[];
+  shiftTemplates?: (ShiftTemplate & { coverageTarget?: number })[];
+  leaves?: LeaveRequest[];
+}
+
+export interface FrozenPayrollResponse {
+  month: string;
+  status: "DRAFT" | "APPROVED" | "PAID";
+  runId?: string;
+  branchId?: string;
+  paid?: boolean;
+  payslips: (Payslip & { fullName: string; role: string; staffNo: string; payType: string; hourlyRate: number; monthlySalary?: number })[];
 }
 
 export const loadAll = (): Promise<Bootstrap> => api<Bootstrap>("/hr/bootstrap");
@@ -106,9 +133,10 @@ export const loadAll = (): Promise<Bootstrap> => api<Bootstrap>("/hr/bootstrap")
 const enc = encodeURIComponent;
 const put = <T>(path: string, body: unknown): Promise<T> => api<T>(path, { method: "PUT", body: JSON.stringify(body) });
 
-const employeeBody = (e: EmployeeProfile) => ({
+const employeeBody = (e: EmployeeProfile & { pin?: string }) => ({
   id: e.id, fullName: e.fullName, role: e.role, phone: e.phone || null, email: e.email || null, branchId: e.branchId,
   hireDate: e.hireDate, payType: e.payType, hourlyRate: e.hourlyRate, monthlySalary: e.payType === "MONTHLY" ? e.monthlySalary ?? null : null,
+  status: e.status, pin: e.pin || null,
 });
 
 export const remote = {
@@ -120,6 +148,12 @@ export const remote = {
   clockOut: (employeeId: string) => post("/hr/attendance/clock-out", { employeeId }),
   toggleBreak: (attendanceId: string) => post(`/hr/attendance/${enc(attendanceId)}/breaks`, {}),
   absent: (employeeId: string, date: string, shift: ShiftCode) => post<{ id: string }>("/hr/attendance/absent", { employeeId, date, shift }),
+  editAttendance: (aid: string, data: { clockIn: string | null; clockOut: string | null; breaks: { start: string; end?: string | null }[]; status: string; reason: string }) =>
+    put<AttendanceRecord>(`/hr/attendance/${enc(aid)}`, data),
+  manualAttendance: (data: { employeeId: string; date: string; shift: ShiftCode; clockIn: string; clockOut?: string | null; breaks?: { start: string; end?: string | null }[]; reason: string; branchId?: string }) =>
+    post<AttendanceRecord>("/hr/attendance/manual", data),
+  unscheduledClockIn: (data: { employeeId: string; shift: ShiftCode; branchId?: string }) =>
+    post<AttendanceRecord>("/hr/attendance/unscheduled", data),
   restore: (a: AttendanceRecord) => put("/hr/attendance/restore", {
     employeeId: a.employeeId, date: a.shiftDate, shift: a.shift, status: a.status, clockIn: a.clockIn || null, clockOut: a.clockOut ?? null,
     lateMinutes: a.lateMinutes, overtimeHours: a.overtimeHours, overtimeMultiplier: a.overtimeMultiplier,
@@ -128,8 +162,17 @@ export const remote = {
   /** branch undefined = the company-wide run */
   approvePayroll: (month: string, branch?: string) => post(`/hr/payroll/${enc(month)}/approve${branch ? `?branch=${enc(branch)}` : ""}`, {}),
   reopenPayroll: (month: string, branch?: string) => post(`/hr/payroll/${enc(month)}/reopen${branch ? `?branch=${enc(branch)}` : ""}`, {}),
+  getFrozenPayslips: (month: string, branch?: string) =>
+    api<FrozenPayrollResponse>(`/hr/payroll/${enc(month)}/payslips${branch ? `?branch=${enc(branch)}` : ""}`),
   addLog: (l: PerformanceLog) => post("/hr/performance-logs", {
     id: l.id, employeeId: l.employeeId, type: l.type, rating: l.rating ?? null, severity: l.severity, note: l.note, reference: l.reference ?? null,
   }),
   deleteLog: (id: string) => api(`/hr/performance-logs/${enc(id)}`, { method: "DELETE" }),
+  batchSchedule: (entries: { employeeId: string; date: string; shift: ShiftCode | null }[], branchId?: string) =>
+    put<{ count: number }>("/hr/schedule/batch", { entries, branchId }),
+  getLeaves: (branch?: string) => api<LeaveRequest[]>(`/hr/leaves${branch ? `?branch=${enc(branch)}` : ""}`),
+  requestLeave: (data: { employeeId: string; leaveType: LeaveType; startDate: string; endDate: string; days?: number; note?: string; branchId?: string }) =>
+    post<LeaveRequest>("/hr/leaves", data),
+  decideLeave: (lid: string, approve: boolean, note?: string) =>
+    post<LeaveRequest>(`/hr/leaves/${enc(lid)}/decision`, { approve, note }),
 };

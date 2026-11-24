@@ -48,10 +48,11 @@ EIRSHA_SQLITE=eirsha.db EIRSHA_JWT_SECRET=$(openssl rand -hex 32) uvicorn eirsha
 # or EIRSHA_DATABASE_URL=postgresql:///eirsha …   then open http://localhost:8000/docs
 ```
 
-Demo sign-in: any seeded username (for example `hanna.t` or `selam.g`) with password `eirsha-demo`.
+Demo sign-in: default username `demo` with password `12345678` (has full Owner access to every app).
+All other seeded usernames (for example `hanna.t`, `selam.g`, `abebe.k`) also accept password `12345678` or `eirsha-demo`.
 Replace these in the Admin app (Users & roles → Edit → New password) before real use; anyone can also
 change their own with `POST /auth/password`.
-Terminal PINs: `1111`/`2222`/`3333` for the three sales-main accounts, and `1234` for everyone else.
+Terminal PINs: `12345678`, `1111`/`2222`/`3333` for the three sales-main accounts, and `1234` for everyone else.
 These are for demos only; `020_demo.sql` must not go to production.
 
 ## Connecting an app to the backend

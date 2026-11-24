@@ -31,16 +31,19 @@ const shiftChip = (a: AttendanceRecord): string =>
    <small class="mono">${fmtTime(a.scheduledStart)}–${fmtTime(a.scheduledEnd)}</small>`;
 
 function actions(a: AttendanceRecord): string {
-  if (a.shiftDate !== today()) return "";
+  const editBtn = `<button type="button" class="btn small icon-btn ghost" data-action="edit-attendance" data-value="${a.id}" title="${t("Edit attendance")}">${icon("edit")}</button>`;
+  if (a.shiftDate !== today()) return editBtn;
   if (a.status === "SCHEDULED") {
     return `<button type="button" class="btn small primary" data-action="clock-in" data-value="${a.id}">${icon("play")} ${t("Clock in")}</button>
-      <button type="button" class="btn small ghost" data-action="mark-absent" data-value="${a.id}">${t("Mark absent")}</button>`;
+      <button type="button" class="btn small ghost" data-action="mark-absent" data-value="${a.id}">${t("Mark absent")}</button>
+      ${editBtn}`;
   }
   if (a.status === "CLOCKED_IN") {
     return `<button type="button" class="btn small" data-action="toggle-break" data-value="${a.id}">${onBreak(a) ? `${icon("play")} ${t("End break")}` : `${icon("pause")} ${t("Start break")}`}</button>
-      <button type="button" class="btn small primary" data-action="clock-out" data-value="${a.id}">${icon("check")} ${t("Clock out")}</button>`;
+      <button type="button" class="btn small primary" data-action="clock-out" data-value="${a.id}">${icon("check")} ${t("Clock out")}</button>
+      ${editBtn}`;
   }
-  return "";
+  return editBtn;
 }
 
 /** The board as table rows (also used on the Today page). */
@@ -95,6 +98,7 @@ export function renderAttendance(): string {
         <label class="date-pick"><span class="sr">${t("Day")}</span><input type="date" class="input" max="${today()}" value="${day}" data-bind="att.day"></label>
         <button type="button" class="btn icon-btn" data-action="att-day" data-value="1" aria-label="${t("Next day")}" ${isToday ? "disabled" : ""}>${icon("chevr")}</button>
         ${isToday ? "" : `<button type="button" class="btn small" data-action="att-today">${t("Today")}</button>`}
+        <button type="button" class="btn small primary" data-action="add-attendance">${icon("plus")} ${t("Add / Clock in staff")}</button>
       </div></div>
     <div class="stat-row six">
       <div class="stat"><span>${t("Scheduled")}</span><strong class="num">${counts.scheduled}</strong></div>
@@ -170,4 +174,6 @@ export const attendanceActions: ActionMap = {
       (a.overtimeHours ? ` · ${t("overtime {h}", { h: fmtH(a.overtimeHours) })}` : ""), before);
   },
   "mark-absent": (el) => openModal({ kind: "absent", id: el.dataset.value ?? "" }, el),
+  "edit-attendance": (el) => openModal({ kind: "edit-attendance", id: el.dataset.value ?? "" }, el),
+  "add-attendance": (el) => openModal({ kind: "add-attendance", date: state.attDay }, el),
 };

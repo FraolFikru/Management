@@ -1477,6 +1477,27 @@ def _local(dt: datetime) -> datetime:
     return dt.astimezone(ADDIS)
 
 
+def compute_attendance_metrics(scheduled_start_iso: str, shift_date: str, clock_in_iso: str,
+                               clock_out_iso: str | None, breaks: list[dict]) -> dict:
+    ci = _dt(clock_in_iso)
+    ss = _dt(scheduled_start_iso)
+    late_min = max(0, int((ci - ss).total_seconds() // 60))
+    late_minutes = late_min if late_min > LATE_GRACE_MIN else 0
+    if not clock_out_iso:
+        return {"late_minutes": late_minutes, "overtime_hours": Decimal("0"), "overtime_multiplier": Decimal("1.5")}
+    co = _dt(clock_out_iso)
+    if co <= ci:
+        raise Invalid("clock-out time must be after clock-in time")
+    break_sec = sum((_dt(b["end"]) - _dt(b["start"])).total_seconds() for b in breaks if b.get("end"))
+    worked_hrs = max(Decimal("0"), Decimal(str((co - ci).total_seconds() - break_sec)) / Decimal("3600"))
+    ot_raw = max(Decimal("0"), worked_hrs - NORMAL_DAY_HOURS)
+    ot_hours = (ot_raw * 4).quantize(Decimal("1")) / 4
+    local_co = co.astimezone(ADDIS)
+    is_sunday = date.fromisoformat(shift_date).weekday() == 6
+    mult = Decimal("2.0") if is_sunday else (Decimal("1.75") if local_co.hour >= 22 or local_co.hour < 5 else Decimal("1.5"))
+    return {"late_minutes": late_minutes, "overtime_hours": ot_hours, "overtime_multiplier": mult}
+
+
 def clock_in(db: Db, actor: Actor, employee_id: str, at: str | None = None, device_id: str | None = None) -> dict:
     at_dt = _dt(at or now_iso())
     day = _local(at_dt).date().isoformat()
@@ -1582,10 +1603,27 @@ def payslip(db: Db, emp: dict, month: str, today: str | None = None) -> dict:
     hire = str(emp["hire_date"])
     start_day = int(hire[-2:]) if hire > first else 1
     employed = 0 if hire > to else max(0, days_so_far - start_day + 1)
+
+    # Approved leave integration
+    paid_leave_days = Decimal(0)
+    unpaid_leave_days = Decimal(0)
+    for lv in db.all("""SELECT * FROM leave_request WHERE employee_id = ? AND status = 'APPROVED'
+                        AND start_date <= ? AND end_date >= ?""", (emp["user_id"], to, first)):
+        st_day = max(date.fromisoformat(first), date.fromisoformat(str(lv["start_date"])[:10]))
+        en_day = min(date.fromisoformat(to), date.fromisoformat(str(lv["end_date"])[:10]))
+        if en_day >= st_day:
+            cnt = (en_day - st_day).days + 1
+            if lv["is_paid"]:
+                paid_leave_days += Decimal(cnt)
+            else:
+                unpaid_leave_days += Decimal(cnt)
+
     if emp["pay_type"] == "MONTHLY":
         salary = D(emp["monthly_salary"]) if emp["monthly_salary"] is not None else rate * MONTH_HOURS
-        base = salary * (Decimal(employed) / days_in_month if (prorated or start_day > 1) else 1)
+        payable = max(Decimal(0), Decimal(employed) - unpaid_leave_days) if (prorated or start_day > 1 or unpaid_leave_days > 0) else Decimal(days_in_month)
+        base = salary * (payable / Decimal(days_in_month))
     else:
+        regular += paid_leave_days * NORMAL_DAY_HOURS
         base = regular * rate
     gross = base + ot_pay
     scale = Decimal(days_in_month) / days_so_far if prorated else Decimal(1)
