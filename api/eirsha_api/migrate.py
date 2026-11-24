@@ -461,12 +461,9 @@ def migrate() -> None:
             kitchen_usage(db)
             ingredient_catalogue(db)
             starter_recipes(db)
-<<<<<<< HEAD
+            stock_tracking(db)
             ensure_all_employees(db)
             leave_management(db)
-=======
-            stock_tracking(db)
->>>>>>> 87a7c55d999bba25a263e36aa692e75b2c0314c5
     except Exception:
         log.exception("seer: migration failed")
         raise
