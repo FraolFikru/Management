@@ -16,6 +16,7 @@ export const CONTENT: HelpContent = {
   intro: "For purchasing and inventory: record what you buy, what is wasted and what you spend, so stock and costs stay correct.",
   steps: [
     { title: "Record every purchase", body: "Purchases: search the item (a few letters is enough), then the quantity, price, supplier and how you paid. No receipt or invoice needed. Stock goes up when it's saved." },
+    { title: "Buy what the manager asked for", body: "When a manager sends a restock request, it appears at the top of Purchases. Tap Buy now to record the purchase, or Can't buy to send back a reason. The request closes on its own once you log the purchase." },
     { title: "Report waste", body: "Waste: what was thrown away and why. The branch manager approves it before stock goes down." },
     { title: "Log expenses", body: "Expenses: spending that isn't stock — transport, repairs, small supplies." },
     { title: "Check the dashboard", body: "Spending for the period and the items running low." },

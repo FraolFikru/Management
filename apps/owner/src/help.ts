@@ -16,7 +16,7 @@ export const CONTENT: HelpContent = {
   steps: [
     { title: "Check your day at a glance", body: "Open the Dashboard each morning: balances across telebirr, cash and CBE, this month's revenue and expenses, and your profit margin." },
     { title: "Keep costs inside budget", body: "Budgets ranks categories worst first and projects month-end spend from today's pace. Tap the pencil to change a budget." },
-    { title: "Follow up on transactions", body: "On Transactions, search by ID, supplier or category, and check Pending and Failed payments every day." },
+    { title: "Follow up on transactions", body: "On Transactions, search by ID, supplier or category, and check Pending and Failed payments every day. Tap the \"…\" on any row to see the full details — items, VAT, who approved it and, for a sale, what the kitchen used." },
     { title: "Plan with Goals and Reports", body: "Track monthly targets on Goals, and generate the weekly P&L and the monthly tax summary for your accountant." },
     { title: "Give access to the System Admins", body: "System Admins: create the accounts that run the Admin app. They create everyone else. Deactivate one and they're signed out at once." },
   ],
