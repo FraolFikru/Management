@@ -74,6 +74,8 @@ export const OT_NIGHT = 1.75;
 export const OT_REST_DAY = 2.0;
 /** Grace period before a clock-in counts as late. */
 export const LATE_GRACE_MIN = 5;
+/** Maximum wait window before an unclocked scheduled shift is considered absent. */
+export const AUTO_ABSENT_MINUTES = 30;
 
 /* ---------- statutory deductions ---------- */
 

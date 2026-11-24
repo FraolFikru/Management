@@ -343,10 +343,16 @@ export function clockIn(id: string): AttendanceRecord | null {
   const a = db.attendance.find((x) => x.id === id);
   if (!a || a.status !== "SCHEDULED") return null;
   const now = new Date();
-  a.clockIn = now.toISOString();
   const late = Math.round((now.getTime() - new Date(a.scheduledStart).getTime()) / 60_000);
-  a.lateMinutes = late > LATE_GRACE_MIN ? late : 0;
-  a.status = "CLOCKED_IN";
+  if (late > 30) {
+    a.status = "ABSENT";
+    a.clockIn = "";
+    a.lateMinutes = 0;
+  } else {
+    a.clockIn = now.toISOString();
+    a.lateMinutes = late > 0 ? late : 0;
+    a.status = "CLOCKED_IN";
+  }
   a.loggedBy = state.userId;
   const was = { ...snapshotOf(a), status: "SCHEDULED" as const, clockIn: "", lateMinutes: 0 };
   pushInOrder(shiftKey(a), () => remote.clockIn(a.employeeId), () => restoreLocal(was), (r) => { serverId.set(a.id, r.id); });

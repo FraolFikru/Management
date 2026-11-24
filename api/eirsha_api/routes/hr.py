@@ -135,6 +135,7 @@ def break_toggle(aid: str, p: Principal = Depends(require("hr.attendance_self", 
 
 @router.get("/attendance")
 def attendance(date: str, p: Principal = Depends(require("hr.view")), db: Db = Depends(get_db)):
+    s.auto_mark_absent_overdue_shifts(db, p.actor.org_id)
     return db.all("SELECT * FROM attendance_record WHERE branch_id = ? AND work_date = ? ORDER BY scheduled_start", (branch_of(p), date))
 
 
@@ -783,6 +784,7 @@ HR_ROLE_OK = {"HR_OFFICER", "ADMIN", "OWNER", "BRANCH_MANAGER"}
 @router.get("/bootstrap")
 def hr_bootstrap(p: Principal = Depends(require("hr.view")), db: Db = Depends(get_db)):
     org = p.actor.org_id
+    s.auto_mark_absent_overdue_shifts(db, org)
     iso = s._iso
     since = (date.fromisoformat(s.business_date()) - timedelta(days=42)).isoformat()
     branches = [{"id": b["id"], "name": b["name"]} for b in db.all("SELECT id, name FROM branch WHERE org_id = ? AND deleted_at IS NULL ORDER BY name", (org,))]
@@ -816,11 +818,14 @@ def hr_bootstrap(p: Principal = Depends(require("hr.view")), db: Db = Depends(ge
                            "loggedBy": a["logged_by"] or ""})
     today = s.business_date()
     sunday = date.fromisoformat(today).weekday() == 6
+    now_utc = datetime.now(timezone.utc)
     for r in schedule:                              # today's planned shifts nobody has clocked yet
         if r["date"] == today and (r["employeeId"], today, r["shift"]) not in seen:
             st, en = _window(db, org, today, r["shift"])
+            is_overdue = now_utc > s._dt(st) + timedelta(minutes=s.AUTO_ABSENT_MINUTES)
+            status = "ABSENT" if is_overdue else "SCHEDULED"
             attendance.append({"id": f"sched-{r['id']}", "employeeId": r["employeeId"], "employeeName": names.get(r["employeeId"], ""),
-                                "shiftDate": today, "clockIn": "", "overtimeHours": 0, "status": "SCHEDULED", "shift": r["shift"],
+                                "shiftDate": today, "clockIn": "", "overtimeHours": 0, "status": status, "shift": r["shift"],
                                 "scheduledStart": st, "scheduledEnd": en, "breaks": [], "lateMinutes": 0,
                                 "overtimeMultiplier": 2.0 if sunday else 1.5, "loggedBy": ""})
     logs = [{"id": l["id"], "employeeId": l["employee_id"], "type": l["log_type"], **({"rating": int(l["rating"])} if l["rating"] is not None else {}),

@@ -30,6 +30,7 @@ ADDIS = timezone(timedelta(hours=3))
 NORMAL_DAY_HOURS = Decimal(8)
 MONTH_HOURS = Decimal(208)
 LATE_GRACE_MIN = 5
+AUTO_ABSENT_MINUTES = 30
 
 
 # ------------------------------------------------------------------ errors & actor
@@ -1537,7 +1538,13 @@ def clock_in(db: Db, actor: Actor, employee_id: str, at: str | None = None, devi
     tmpl = {r["code"]: r for r in db.all("SELECT * FROM shift_template WHERE org_id = ? AND branch_id IS NULL", (actor.org_id,))}
 
     def window(code: str) -> tuple[datetime, datetime]:
-        t = tmpl[code]
+        t = tmpl.get(code)
+        if not t:
+            times = {"MORNING": ("08:00", "16:00"), "DAY": ("10:00", "18:00"), "AFTERNOON": ("14:00", "22:00"), "EVENING": ("17:00", "01:00")}
+            st_str, en_str = times.get(code, ("08:00", "16:00"))
+            s = datetime.fromisoformat(f"{day}T{st_str}").replace(tzinfo=ADDIS)
+            e = datetime.fromisoformat(f"{day}T{en_str}").replace(tzinfo=ADDIS)
+            return s, e + (timedelta(days=1) if e <= s else timedelta())
         s = datetime.fromisoformat(f"{day}T{str(t['start_time'])[:5]}").replace(tzinfo=ADDIS)
         e = datetime.fromisoformat(f"{day}T{str(t['end_time'])[:5]}").replace(tzinfo=ADDIS)
         return s, e + (timedelta(days=1) if e <= s else timedelta())
@@ -1547,10 +1554,29 @@ def clock_in(db: Db, actor: Actor, employee_id: str, at: str | None = None, devi
         code, branch = entry["shift_code"], entry["branch_id"]
     else:
         entry, branch = None, emp["home_branch_id"]
-        code = min(tmpl, key=lambda c: abs((window(c)[0] - at_dt).total_seconds()))
+        code = min(tmpl, key=lambda c: abs((window(c)[0] - at_dt).total_seconds())) if tmpl else "MORNING"
     s, e = window(code)
-    late = int((at_dt - s).total_seconds() // 60)
-    late = late if late > LATE_GRACE_MIN else 0
+    late_min = int((at_dt - s).total_seconds() // 60)
+
+    # If scheduled and more than 30 minutes late, considered ABSENT
+    if entry and late_min > AUTO_ABSENT_MINUTES:
+        existing = db.one("SELECT id FROM attendance_record WHERE employee_id = ? AND work_date = ? AND shift_code = ?", (employee_id, day, code))
+        row = {"status": "ABSENT", "clock_in": None, "clock_out": None, "late_minutes": 0, "logged_by": actor.user_id}
+        if existing:
+            db.update("attendance_record", {"id": existing["id"]}, row)
+            aid = existing["id"]
+        else:
+            aid = new_id("att")
+            db.insert("attendance_record", {"id": aid, "org_id": actor.org_id, "branch_id": branch, "employee_id": employee_id,
+                                            "schedule_entry_id": entry["id"], "work_date": day, "shift_code": code,
+                                            "scheduled_start": s.astimezone(timezone.utc).isoformat(),
+                                            "scheduled_end": e.astimezone(timezone.utc).isoformat(), **row})
+        audit(db, actor, "HR", "attendance.absent", "attendance_record", aid, "Marked absent (over 30 min late for {shift})",
+              {"shift": code, "late": late_min}, branch_id=branch)
+        return db.one("SELECT * FROM attendance_record WHERE id = ?", (aid,))
+
+    # Early (late_min <= 0, time starts immediately at login) or within 30 min (0 < late_min <= 30)
+    late = max(0, late_min)
     existing = db.one("SELECT id FROM attendance_record WHERE employee_id = ? AND work_date = ? AND shift_code = ?", (employee_id, day, code))
     row = {"clock_in": at_dt.astimezone(timezone.utc).isoformat(), "status": "CLOCKED_IN", "late_minutes": late,
            "clock_method": "PIN" if actor.user_id == employee_id else "MANAGER", "device_id": device_id, "logged_by": actor.user_id}
@@ -1571,6 +1597,91 @@ def clock_in(db: Db, actor: Actor, employee_id: str, at: str | None = None, devi
     audit(db, actor, "HR", "attendance.clock_in", "attendance_record", aid, "Clock-in {shift} ({late} min late)",
           {"shift": code, "late": late}, branch_id=branch)
     return db.one("SELECT * FROM attendance_record WHERE id = ?", (aid,))
+
+
+def auto_mark_absent_overdue_shifts(db: Db, org_id: str | None = None) -> int:
+    """Find scheduled shifts whose scheduled_start + 30 minutes has passed without a clock-in,
+    and automatically mark them as ABSENT."""
+    now_dt = datetime.now(timezone.utc)
+    cutoff_dt = now_dt - timedelta(minutes=AUTO_ABSENT_MINUTES)
+    cutoff_iso = cutoff_dt.isoformat()
+    now_addis = now_dt.astimezone(ADDIS)
+    today = now_addis.date().isoformat()
+    marked_count = 0
+
+    org_filter = "AND org_id = ?" if org_id else ""
+    params = (cutoff_iso, org_id) if org_id else (cutoff_iso,)
+
+    # 1. Update existing attendance_record where status is SCHEDULED and scheduled_start < cutoff
+    for r in db.all(f"SELECT id FROM attendance_record WHERE status = 'SCHEDULED' AND scheduled_start < ? {org_filter}", params):
+        db.update("attendance_record", {"id": r["id"]}, {"status": "ABSENT", "clock_in": None, "clock_out": None, "late_minutes": 0})
+        marked_count += 1
+
+    # 2. Check schedule_entry up to today that have no attendance_record yet
+    sched_params = (today, org_id) if org_id else (today,)
+    sched_sql = f"""SELECT s.* FROM schedule_entry s
+                    WHERE s.status <> 'CANCELLED' AND s.work_date <= ?
+                    AND NOT EXISTS (
+                        SELECT 1 FROM attendance_record a
+                        WHERE a.employee_id = s.employee_id AND a.work_date = s.work_date AND a.shift_code = s.shift_code
+                    ) {org_filter.replace('AND org_id', 'AND s.org_id')}"""
+    tmpl_map = {t["code"]: t for t in db.all("SELECT * FROM shift_template WHERE branch_id IS NULL")}
+    for s_entry in db.all(sched_sql, sched_params):
+        t = tmpl_map.get(s_entry["shift_code"])
+        if t:
+            st_str, en_str = str(t["start_time"])[:5], str(t["end_time"])[:5]
+        else:
+            times = {"MORNING": ("08:00", "16:00"), "DAY": ("10:00", "18:00"), "AFTERNOON": ("14:00", "22:00"), "EVENING": ("17:00", "01:00")}
+            st_str, en_str = times.get(s_entry["shift_code"], ("08:00", "16:00"))
+        s_dt = datetime.fromisoformat(f"{s_entry['work_date']}T{st_str}").replace(tzinfo=ADDIS)
+        e_dt = datetime.fromisoformat(f"{s_entry['work_date']}T{en_str}").replace(tzinfo=ADDIS)
+        if e_dt <= s_dt:
+            e_dt += timedelta(days=1)
+        if now_dt > s_dt.astimezone(timezone.utc) + timedelta(minutes=AUTO_ABSENT_MINUTES):
+            aid = new_id("att")
+            db.insert("attendance_record", {
+                "id": aid, "org_id": s_entry["org_id"], "branch_id": s_entry["branch_id"],
+                "employee_id": s_entry["employee_id"], "schedule_entry_id": s_entry["id"],
+                "work_date": s_entry["work_date"], "shift_code": s_entry["shift_code"],
+                "scheduled_start": s_dt.astimezone(timezone.utc).isoformat(),
+                "scheduled_end": e_dt.astimezone(timezone.utc).isoformat(),
+                "status": "ABSENT", "clock_in": None, "clock_out": None, "late_minutes": 0,
+            })
+            marked_count += 1
+    return marked_count
+
+
+def auto_clock_in_on_login(db: Db, user: dict, branch_id: str | None = None) -> dict | None:
+    """When a user signs in, automatically clock them in for their shift today.
+    - If they log in early, their clock-in begins immediately at their login time.
+    - If they arrive within 30 minutes after scheduled shift start, they are clocked in with lateness recorded.
+    - If they arrive > 30 minutes after scheduled start, they missed the shift window and are considered ABSENT."""
+    try:
+        user_id = user["id"]
+        org_id = user.get("org_id")
+        if not org_id:
+            return None
+
+        # Clean up any overdue shifts first
+        auto_mark_absent_overdue_shifts(db, org_id)
+
+        # Check if user is an active employee
+        emp = db.one("SELECT e.*, u.home_branch_id FROM employee e JOIN app_user u ON u.id = e.user_id WHERE e.user_id = ? AND e.org_id = ?", (user_id, org_id))
+        if not emp or emp["status"] != "ACTIVE":
+            return None
+
+        # If already clocked in today, nothing to do
+        if db.scalar("SELECT 1 FROM attendance_record WHERE employee_id = ? AND status = 'CLOCKED_IN'", (user_id,)):
+            return None
+
+        now_dt = datetime.now(timezone.utc)
+        target_branch = branch_id or emp.get("branch_id") or user.get("home_branch_id")
+        actor = Actor.load(db, user_id, target_branch)
+        return clock_in(db, actor, user_id, at=now_dt.isoformat())
+    except Exception as e:
+        import logging
+        logging.getLogger("eirsha.auth").info("auto_clock_in_on_login for %s: %s", user.get("id"), e)
+        return None
 
 
 def _worked_hours(db: Db, rec: dict) -> Decimal:

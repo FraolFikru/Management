@@ -672,6 +672,44 @@ def test_no_master_password_and_owner_not_on_payroll(db: Db) -> None:
     assert not db.scalar("SELECT 1 FROM payslip WHERE employee_id = ?", (owner["id"],))
 
 
+def test_auto_clock_in_and_absent_policy(db: Db) -> None:
+    meron = who(db, "Meron Girma")
+    d0 = date.today()
+    # 1. Early clock-in test: scheduled EVENING (14:00), arrives at 13:30 (30 min early)
+    db.insert("schedule_entry", {"id": "sch-early", "org_id": "STORE-01", "branch_id": BOLE, "employee_id": meron.user_id,
+                                 "work_date": d0.isoformat(), "shift_code": "EVENING", "status": "PUBLISHED"})
+    at_early = datetime(d0.year, d0.month, d0.day, 13, 30, tzinfo=s.ADDIS)
+    a_early = s.clock_in(db, meron, meron.user_id, at_early.isoformat())
+    assert a_early["status"] == "CLOCKED_IN"
+    assert a_early["late_minutes"] == 0
+    assert "10:30" in a_early["clock_in"] or "13:30" in str(datetime.fromisoformat(a_early["clock_in"]).astimezone(s.ADDIS))
+
+    # Reset attendance for next test
+    db.conn.execute("DELETE FROM attendance_record WHERE employee_id = ?", (meron.user_id,))
+
+    # 2. Arrives within 30-min interval: arrives at 14:15 (15 min late)
+    at_late = datetime(d0.year, d0.month, d0.day, 14, 15, tzinfo=s.ADDIS)
+    a_late = s.clock_in(db, meron, meron.user_id, at_late.isoformat())
+    assert a_late["status"] == "CLOCKED_IN"
+    assert a_late["late_minutes"] == 15
+    assert "11:15" in a_late["clock_in"] or "14:15" in str(datetime.fromisoformat(a_late["clock_in"]).astimezone(s.ADDIS))
+
+    # Reset attendance for next test
+    db.conn.execute("DELETE FROM attendance_record WHERE employee_id = ?", (meron.user_id,))
+
+    # 3. Arrives > 30 min late: arrives at 14:45 (> 30 min late for 14:00 shift) -> marked ABSENT
+    at_absent = datetime(d0.year, d0.month, d0.day, 14, 45, tzinfo=s.ADDIS)
+    a_absent = s.clock_in(db, meron, meron.user_id, at_absent.isoformat())
+    assert a_absent["status"] == "ABSENT"
+    assert a_absent["clock_in"] is None
+
+    # 4. Auto clock-in on login
+    db.conn.execute("DELETE FROM attendance_record WHERE employee_id = ?", (meron.user_id,))
+    u = db.one("SELECT * FROM app_user WHERE id = ?", (meron.user_id,))
+    s_clock = s.auto_clock_in_on_login(db, u, BOLE)
+    assert s_clock is not None
+
+
 def fails(f, exc) -> None:
     """f must be refused with exc."""
     try:
@@ -686,7 +724,7 @@ TESTS = [test_pos_to_kds_to_zreport, test_purchase_review_bill_withholding, test
          test_dispatch_from_purchases, test_restock_minimums, test_owners_need_a_second_owner,
          test_ingredients_used_flow, test_new_ingredient_list, test_dispatch_settles_purchases,
          test_reset_keeps_setup_and_one_login, test_branch_chooses_its_stock,
-         test_no_master_password_and_owner_not_on_payroll]
+         test_no_master_password_and_owner_not_on_payroll, test_auto_clock_in_and_absent_policy]
 
 if __name__ == "__main__":
     failed = 0

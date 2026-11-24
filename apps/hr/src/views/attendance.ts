@@ -22,8 +22,11 @@ export function statusOf(a: AttendanceRecord): { kind: string; label: string } {
   if (a.status === "ABSENT") return { kind: "bad", label: t("Absent") };
   if (a.status === "COMPLETED") return { kind: "done", label: t("Completed") };
   if (a.status === "CLOCKED_IN") return onBreak(a) ? { kind: "break", label: t("On break") } : { kind: "good", label: t("On shift") };
-  const late = Date.now() > new Date(a.scheduledStart).getTime() + 5 * 60_000;
-  return late ? { kind: "warn", label: t("Not in yet") } : { kind: "muted", label: t("Scheduled") };
+  const schedTime = new Date(a.scheduledStart).getTime();
+  const now = Date.now();
+  if (now > schedTime + 30 * 60_000) return { kind: "bad", label: t("Absent") };
+  if (now > schedTime) return { kind: "warn", label: t("Not in yet") };
+  return { kind: "muted", label: t("Scheduled") };
 }
 
 const shiftChip = (a: AttendanceRecord): string =>

@@ -8,7 +8,7 @@ from pydantic import BaseModel, Field
 
 from ..auth import issue_tokens, verify_secret
 from ..db import now_iso
-from ..services import audit, Actor
+from ..services import audit, Actor, auto_clock_in_on_login
 from . import Db, Depends, Principal, current, get_db
 
 router = APIRouter(prefix="/auth", tags=["auth"])
@@ -43,6 +43,9 @@ def login(body: PasswordLogin, db: Db = Depends(get_db)):
                 db.update("app_user", {"id": u["id"]}, {"failed_logins": int(u["failed_logins"]) + 1})
             raise HTTPException(401, "wrong username or password")
         out = issue_tokens(db, u, body.branchId or u["home_branch_id"])
+        s_clock = auto_clock_in_on_login(db, u, body.branchId or u["home_branch_id"])
+        if s_clock and s_clock.get("status") == "CLOCKED_IN":
+            out["clockIn"] = s_clock.get("clock_in")
         audit(db, Actor.load(db, u["id"]), "AUTH", "auth.sign_in", "session", out["sessionId"], "Signed in")
         return out
 
@@ -59,6 +62,9 @@ def pin_login(body: PinLogin, db: Db = Depends(get_db), x_device_id: str = Heade
         if not u or not verify_secret(body.pin, u["pin_hash"]):
             raise HTTPException(401, "wrong staff code or PIN")
         out = issue_tokens(db, u, dev["branch_id"], device_id=dev["id"])
+        s_clock = auto_clock_in_on_login(db, u, dev["branch_id"])
+        if s_clock and s_clock.get("status") == "CLOCKED_IN":
+            out["clockIn"] = s_clock.get("clock_in")
         audit(db, Actor.load(db, u["id"], dev["branch_id"], dev["id"]), "AUTH", "auth.sign_in", "session", out["sessionId"], "Signed in on {device}", {"device": dev["name"]})
         return out
 
@@ -87,6 +93,9 @@ def staff_pin_login(body: PinLogin, db: Db = Depends(get_db)):
             failed = False
             db.update("app_user", {"id": u["id"]}, {"locked_until": None})
             out = issue_tokens(db, u, u["home_branch_id"])
+            s_clock = auto_clock_in_on_login(db, u, u["home_branch_id"])
+            if s_clock and s_clock.get("status") == "CLOCKED_IN":
+                out["clockIn"] = s_clock.get("clock_in")
             audit(db, Actor.load(db, u["id"]), "AUTH", "auth.sign_in", "session", out["sessionId"], "Signed in with PIN")
     if failed:                                        # raised outside the transaction so the failed-try count is kept
         raise HTTPException(401, "wrong staff code or PIN")

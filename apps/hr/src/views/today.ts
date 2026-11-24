@@ -15,9 +15,10 @@ export function renderToday(): string {
   const list = attendanceOn(day);
   const on = list.filter((a) => a.status === "CLOCKED_IN" && !onBreak(a)).length;
   const brk = list.filter(onBreak).length;
-  const notIn = list.filter((a) => a.status === "SCHEDULED" && Date.now() > new Date(a.scheduledStart).getTime() + 5 * 60_000);
+  const now = Date.now();
+  const notIn = list.filter((a) => a.status === "SCHEDULED" && now > new Date(a.scheduledStart).getTime() && now <= new Date(a.scheduledStart).getTime() + 30 * 60_000);
   const late = list.filter((a) => a.lateMinutes > 0).length + notIn.length;
-  const absent = list.filter((a) => a.status === "ABSENT").length;
+  const absent = list.filter((a) => a.status === "ABSENT" || (a.status === "SCHEDULED" && now > new Date(a.scheduledStart).getTime() + 30 * 60_000)).length;
   const hoursToday = list.reduce((s, a) => s + workedHours(a), 0);
   const month = day.slice(0, 7);
   const net = branchStaff(true).reduce((s, e) => s + payslip(e, month).grossTaxable, 0);
