@@ -36,26 +36,24 @@ class PasswordChange(BaseModel):
 
 @router.post("/login")
 def login(body: PasswordLogin, db: Db = Depends(get_db)):
+    """Username + password, checked against that account's own password only. There is no shared demo
+    login or master password: on a demo database, sign in with a seeded username (see README)."""
     with db.tx():
-        uname = body.username.strip().lower()
-        if uname == "demo" and body.password in ("12345678", "eirsha-demo"):
-            u = db.one("SELECT * FROM app_user WHERE lower(username) = 'demo' AND is_active AND deleted_at IS NULL")
-            if not u:
-                u = db.one("SELECT * FROM app_user WHERE role_code = 'OWNER' AND is_active AND deleted_at IS NULL ORDER BY id LIMIT 1")
-                if not u:
-                    u = db.one("SELECT * FROM app_user WHERE is_active AND deleted_at IS NULL ORDER BY id LIMIT 1")
+        u = db.one("SELECT * FROM app_user WHERE lower(username) = lower(CAST(? AS text)) AND is_active AND deleted_at IS NULL",
+                   (body.username.strip(),))
+        failed = not u or not verify_secret(body.password, u["password_hash"])
+        if failed:
+            if u:
+                db.update("app_user", {"id": u["id"]}, {"failed_logins": int(u["failed_logins"] or 0) + 1})
         else:
-            u = db.one("SELECT * FROM app_user WHERE lower(username) = lower(CAST(? AS text)) AND is_active AND deleted_at IS NULL", (uname,))
-            if not u or not verify_secret(body.password, u["password_hash"]):
-                if u:
-                    db.update("app_user", {"id": u["id"]}, {"failed_logins": int(u["failed_logins"]) + 1})
-                raise HTTPException(401, "wrong username or password")
-        out = issue_tokens(db, u, body.branchId or u["home_branch_id"])
-        s_clock = auto_clock_in_on_login(db, u, body.branchId or u["home_branch_id"])
-        if s_clock and s_clock.get("status") == "CLOCKED_IN":
-            out["clockIn"] = s_clock.get("clock_in")
-        audit(db, Actor.load(db, u["id"]), "AUTH", "auth.sign_in", "session", out["sessionId"], "Signed in")
-        return out
+            out = issue_tokens(db, u, body.branchId or u["home_branch_id"])
+            s_clock = auto_clock_in_on_login(db, u, body.branchId or u["home_branch_id"])
+            if s_clock and s_clock.get("status") == "CLOCKED_IN":
+                out["clockIn"] = s_clock.get("clock_in")
+            audit(db, Actor.load(db, u["id"]), "AUTH", "auth.sign_in", "session", out["sessionId"], "Signed in")
+    if failed:                                        # raised outside the transaction so the failed-try count is kept
+        raise HTTPException(401, "wrong username or password")
+    return out
 
 
 @router.post("/pin")
@@ -87,23 +85,19 @@ def staff_pin_login(body: PinLogin, db: Db = Depends(get_db)):
     (a 4–6 digit PIN is too weak for a manager or admin), and five wrong PINs lock the code for five minutes."""
     from datetime import datetime, timedelta, timezone
     with db.tx():
-        staff = body.staffCode.strip().lower()
-        if staff in ("demo", "w-101") and body.pin in ("12345678", "1234", "1111"):
-            u = db.one("SELECT * FROM app_user WHERE is_active AND deleted_at IS NULL AND (role_code IN ('WAITER', 'SALES_STAFF') OR role_code = 'OWNER') ORDER BY id LIMIT 1")
-            failed = False
+        u = db.one("SELECT * FROM app_user WHERE upper(staff_code) = upper(CAST(? AS text)) AND is_active AND deleted_at IS NULL",
+                   (body.staffCode.strip(),))
+        now = datetime.now(timezone.utc)
+        if u and u["locked_until"] and datetime.fromisoformat(str(u["locked_until"]).replace("Z", "+00:00")) > now:
+            raise HTTPException(429, "too many wrong PINs: wait a few minutes and try again")
+        failed = not u or u["role_code"] not in FLOOR_ROLES or not verify_secret(body.pin, u["pin_hash"])
+        if failed:
+            # A wrong try only counts towards the lock: no session, no clock-in, no "Signed in" entry.
+            if u:
+                n = int(u["failed_logins"] or 0) + 1
+                db.update("app_user", {"id": u["id"]}, {"failed_logins": 0 if n >= PIN_TRIES else n,
+                                                        "locked_until": (now + timedelta(minutes=PIN_LOCK_MINUTES)).isoformat() if n >= PIN_TRIES else None})
         else:
-            u = db.one("SELECT * FROM app_user WHERE upper(staff_code) = upper(CAST(? AS text)) AND is_active AND deleted_at IS NULL", (body.staffCode.strip(),))
-            now = datetime.now(timezone.utc)
-            if u and u["locked_until"] and datetime.fromisoformat(str(u["locked_until"]).replace("Z", "+00:00")) > now:
-                raise HTTPException(429, "too many wrong PINs: wait a few minutes and try again")
-            if not u or u["role_code"] not in FLOOR_ROLES or not verify_secret(body.pin, u["pin_hash"]):
-                if u:
-                    n = int(u["failed_logins"]) + 1
-                    db.update("app_user", {"id": u["id"]}, {"failed_logins": 0 if n >= PIN_TRIES else n,
-                                                            "locked_until": (now + timedelta(minutes=PIN_LOCK_MINUTES)).isoformat() if n >= PIN_TRIES else None})
-                failed = True
-            else:
-                failed = False
             db.update("app_user", {"id": u["id"]}, {"locked_until": None})
             out = issue_tokens(db, u, u["home_branch_id"])
             s_clock = auto_clock_in_on_login(db, u, u["home_branch_id"])

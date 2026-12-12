@@ -710,6 +710,73 @@ def test_auto_clock_in_and_absent_policy(db: Db) -> None:
     assert s_clock is not None
 
 
+# ---- sign-in routes (they need FastAPI; without it only the services above are tested)
+
+def _routes():
+    try:
+        from fastapi import HTTPException
+        from eirsha_api import auth
+        from eirsha_api.routes import auth_routes
+    except ModuleNotFoundError:
+        return None
+    return auth_routes, auth, HTTPException
+
+
+def _status(f, http_exc) -> int:
+    """The HTTP status a route answers with: 200, or the code of the error it raises."""
+    try:
+        f()
+    except http_exc as e:
+        return e.status_code
+    return 200
+
+
+def test_sign_in_has_no_shortcuts(db: Db) -> None:
+    """24 Nov: "demo" / "12345678" signed anyone in as the Owner, and the "demo" / "W-101" staff codes crashed (500)."""
+    r = _routes()
+    if not r:
+        return
+    routes, _, http_exc = r
+    for name, pw in (("demo", "12345678"), ("demo", "eirsha-demo"), ("DEMO ", "12345678")):
+        assert _status(lambda: routes.login(routes.PasswordLogin(username=name, password=pw), db), http_exc) == 401, name
+    for code, pin in (("demo", "1234"), ("W-101", "1111"), ("NOPE-999", "0000")):
+        assert _status(lambda: routes.staff_pin_login(routes.PinLogin(staffCode=code, pin=pin), db), http_exc) == 401, code
+    assert not db.scalar("SELECT 1 FROM auth_session")
+
+
+test_sign_in_has_no_shortcuts.own_tx = True    # type: ignore[attr-defined]  (the routes open their own transactions)
+
+
+def test_wrong_pins_lock_the_staff_code(db: Db) -> None:
+    """Five wrong PINs lock the code for five minutes. A wrong PIN never opens a session, clocks anyone in or
+    is logged as "Signed in" (24 Nov: all three happened, and the lock never held)."""
+    r = _routes()
+    if not r:
+        return
+    routes, auth, http_exc = r
+    meron = who(db, "Meron Girma")                         # sales staff
+    code = db.scalar("SELECT staff_code FROM app_user WHERE id = ?", (meron.user_id,))
+    db.update("app_user", {"id": meron.user_id}, {"pin_hash": auth.hash_secret("4321")})
+    db.insert("schedule_entry", {"id": "sch-pin", "org_id": "STORE-01", "branch_id": BOLE, "employee_id": meron.user_id,
+                                 "work_date": s.business_date(), "shift_code": "EVENING", "status": "PUBLISHED"})
+
+    def pin(p: str) -> int:
+        return _status(lambda: routes.staff_pin_login(routes.PinLogin(staffCode=code, pin=p), db), http_exc)
+
+    assert [pin("0000") for _ in range(5)] == [401] * 5
+    assert db.scalar("SELECT locked_until FROM app_user WHERE id = ?", (meron.user_id,))
+    assert pin("4321") == 429                              # locked: even the right PIN has to wait
+    assert not db.scalar("SELECT 1 FROM auth_session WHERE user_id = ?", (meron.user_id,))
+    assert not db.scalar("SELECT 1 FROM attendance_record WHERE employee_id = ?", (meron.user_id,))
+    assert not db.scalar("SELECT 1 FROM audit_log WHERE actor_user_id = ? AND action = 'auth.sign_in'", (meron.user_id,))
+    db.update("app_user", {"id": meron.user_id}, {"locked_until": None})     # five minutes later
+    assert pin("4321") == 200
+    assert db.scalar("SELECT 1 FROM auth_session WHERE user_id = ?", (meron.user_id,))
+
+
+test_wrong_pins_lock_the_staff_code.own_tx = True    # type: ignore[attr-defined]
+
+
 def fails(f, exc) -> None:
     """f must be refused with exc."""
     try:
@@ -724,7 +791,8 @@ TESTS = [test_pos_to_kds_to_zreport, test_purchase_review_bill_withholding, test
          test_dispatch_from_purchases, test_restock_minimums, test_owners_need_a_second_owner,
          test_ingredients_used_flow, test_new_ingredient_list, test_dispatch_settles_purchases,
          test_reset_keeps_setup_and_one_login, test_branch_chooses_its_stock,
-         test_no_master_password_and_owner_not_on_payroll, test_auto_clock_in_and_absent_policy]
+         test_no_master_password_and_owner_not_on_payroll, test_auto_clock_in_and_absent_policy,
+         test_sign_in_has_no_shortcuts, test_wrong_pins_lock_the_staff_code]
 
 if __name__ == "__main__":
     failed = 0
