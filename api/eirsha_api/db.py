@@ -133,6 +133,14 @@ class Db:
                 raise
             self.conn.execute("COMMIT")
 
+    def lock(self, table: str, **key: Any) -> None:
+        """Hold one row until this transaction ends: a second request for the same row waits, then sees the
+        first one's result (two payments for one bill, two changes to one stock item at the same moment).
+        PostgreSQL only; on SQLite `tx()` already holds the database's write lock (BEGIN IMMEDIATE)."""
+        if self.dialect == "postgres":
+            where = " AND ".join(f"{c} = ?" for c in key)
+            self.execute(f"SELECT 1 FROM {table} WHERE {where} FOR UPDATE", list(key.values()))
+
     def json(self, v: Any) -> Any:
         """JSON columns come back parsed on PostgreSQL, as text on SQLite."""
         import json

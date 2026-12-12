@@ -160,6 +160,7 @@ def apply_stock(db: Db, actor: Actor, branch_id: str, item_id: str, qty: Decimal
     The Manager's LOW STOCK alert fires when stock crosses the reorder point. With `alert` (the kitchen's
     "Ingredients used" step) it fires on every deduction that leaves the item at or below it, and carries
     the dish and portion that used it: {"dish", "orderNumber", "used", "unit"}."""
+    db.lock("branch_stock", branch_id=branch_id, item_id=item_id)   # two changes to one item at once: the second waits, none is lost
     s = db.one("SELECT * FROM branch_stock WHERE branch_id = ? AND item_id = ?", (branch_id, item_id))
     if not s:
         db.insert("branch_stock", {"org_id": actor.org_id, "branch_id": branch_id, "item_id": item_id, "on_hand": 0})
@@ -773,6 +774,7 @@ def cancel_open_order(db: Db, actor: Actor, order_id: str, reason: str = "Abando
 
 
 def pay_order(db: Db, actor: Actor, order_id: str, payments: list[dict]) -> dict:
+    db.lock("customer_order", id=order_id)       # a second payment for this bill waits, then sees what is left to pay
     o = _get(db, "customer_order", order_id, actor.org_id)
     if o["status"] in ("PAID", "VOIDED", "REFUNDED"):
         raise Conflict("order is not payable", status=o["status"])
@@ -1156,6 +1158,7 @@ def review_purchase(db: Db, actor: Actor, purchase_id: str, decision: str, reaso
 
 def pay_bill(db: Db, actor: Actor, bill_id: str, amount: Any, method: str, paid_on: str | None = None,
              reference: str | None = None, money_account_id: str | None = None, *, id: str | None = None) -> dict:
+    db.lock("bill", id=bill_id)                  # one payment on this bill at a time: no paying the vendor twice
     if id and (done := db.one("SELECT * FROM bill_payment WHERE id = ?", (id,))):      # retry of the same payment
         return {"paymentId": id, "amount": str(done["amount"]), "withheld": str(done["withheld"]),
                 "netPaid": str(money(done["amount"]) - money(done["withheld"])), "withholdingRate": str(done["withholding_rate"])}
@@ -1815,6 +1818,7 @@ def approve_payroll(db: Db, actor: Actor, run_id: str) -> dict:
 
 def pay_payroll(db: Db, actor: Actor, run_id: str, money_account_id: str, paid_on: str | None = None) -> dict:
     """Net pay leaves the bank now; PAYE and pension become open tax filings for Finance."""
+    db.lock("payroll_run", id=run_id)            # a second "Pay" on the same run waits, then finds it already PAID
     r = _get(db, "payroll_run", run_id, actor.org_id)
     if r["status"] != "APPROVED":
         raise Conflict("approve the payroll first", status=r["status"])

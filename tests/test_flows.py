@@ -777,6 +777,74 @@ def test_wrong_pins_lock_the_staff_code(db: Db) -> None:
 test_wrong_pins_lock_the_staff_code.own_tx = True    # type: ignore[attr-defined]
 
 
+# ---- two requests at the same moment
+
+def _at_the_same_time(db: Db, n: int, fn, times: int = 1) -> list:
+    """n workers start together, each on its own connection, each running fn in `times` transactions; returns
+    what fn returned or the error it raised. (PostgreSQL. The SQLite test database is one in-memory connection,
+    so there the workers run one after another, which is also what SQLite's write lock does.)"""
+    import threading
+    results: list = []
+
+    def work(d: Db, gate: threading.Barrier | None) -> None:
+        if gate:
+            gate.wait()
+        for _ in range(times):
+            try:
+                with d.tx():
+                    results.append(fn(d))
+            except Exception as e:  # noqa: BLE001 — the caller checks which errors are expected
+                results.append(e)
+
+    if db.dialect != "postgres":
+        for _ in range(n):
+            work(db, None)
+        return results
+    conns = [Db.postgres(os.environ["EIRSHA_TEST_PG"]) for _ in range(n)]
+    gate = threading.Barrier(n)
+    workers = [threading.Thread(target=work, args=(c, gate)) for c in conns]
+    for w in workers:
+        w.start()
+    for w in workers:
+        w.join()
+    for c in conns:
+        c.conn.close()
+    return results
+
+
+def test_one_payment_per_bill_at_a_time(db: Db) -> None:
+    """Two payments for one bill at the same moment (the waiter's phone and the cashier, or a retry) were both
+    accepted on PostgreSQL: a 720 ETB bill was recorded as 1,440 ETB."""
+    meron = who(db, "Meron Girma")
+    with db.tx():
+        o = s.create_order(db, meron, BOLE, "TAKEOUT", [{"menu_item_id": "doro-wat", "quantity": 1}])
+    pay = [{"method": "CASH", "amount": o["total_gross"]}]
+    results = _at_the_same_time(db, 2, lambda d: s.pay_order(d, meron, o["id"], pay))
+    assert sorted(type(x).__name__ for x in results) == ["Conflict", "dict"], results
+    assert db.scalar("SELECT count(*) FROM order_payment WHERE order_id = ? AND status = 'CAPTURED'", (o["id"],)) == 1
+    assert D(db.scalar("SELECT sum(amount) FROM order_payment WHERE order_id = ?", (o["id"],))) == D(o["total_gross"])
+
+
+test_one_payment_per_bill_at_a_time.own_tx = True    # type: ignore[attr-defined]
+
+
+def test_stock_changes_are_not_lost(db: Db) -> None:
+    """Two changes to one stock item at the same moment: on PostgreSQL the second overwrote the first, so the
+    on-hand count drifted away from the stock movements (and low-stock alerts with it)."""
+    hanna = who(db, "Hanna Tesfaye")
+    item = db.scalar("SELECT id FROM inventory_item WHERE org_id = 'STORE-01' AND deleted_at IS NULL ORDER BY id LIMIT 1")
+    with db.tx():
+        s.apply_stock(db, hanna, BOLE, item, Decimal("-1"), "WASTE")      # the item's stock row exists from here on
+    before = D(db.scalar("SELECT on_hand FROM branch_stock WHERE branch_id = ? AND item_id = ?", (BOLE, item)))
+    results = _at_the_same_time(db, 4, lambda d: s.apply_stock(d, hanna, BOLE, item, Decimal("-1"), "WASTE"), times=10)
+    assert not [x for x in results if isinstance(x, Exception)], results
+    after = D(db.scalar("SELECT on_hand FROM branch_stock WHERE branch_id = ? AND item_id = ?", (BOLE, item)))
+    assert before - after == 40, (before, after)
+
+
+test_stock_changes_are_not_lost.own_tx = True    # type: ignore[attr-defined]
+
+
 def fails(f, exc) -> None:
     """f must be refused with exc."""
     try:
@@ -792,7 +860,8 @@ TESTS = [test_pos_to_kds_to_zreport, test_purchase_review_bill_withholding, test
          test_ingredients_used_flow, test_new_ingredient_list, test_dispatch_settles_purchases,
          test_reset_keeps_setup_and_one_login, test_branch_chooses_its_stock,
          test_no_master_password_and_owner_not_on_payroll, test_auto_clock_in_and_absent_policy,
-         test_sign_in_has_no_shortcuts, test_wrong_pins_lock_the_staff_code]
+         test_sign_in_has_no_shortcuts, test_wrong_pins_lock_the_staff_code,
+         test_one_payment_per_bill_at_a_time, test_stock_changes_are_not_lost]
 
 if __name__ == "__main__":
     failed = 0
