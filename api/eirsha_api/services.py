@@ -1655,35 +1655,42 @@ def auto_mark_absent_overdue_shifts(db: Db, org_id: str | None = None) -> int:
 
 
 def auto_clock_in_on_login(db: Db, user: dict, branch_id: str | None = None) -> dict | None:
-    """When a user signs in, automatically clock them in for their shift today.
+    """When a user signs in, automatically clock them in for the shift HR planned for them today.
     - If they log in early, their clock-in begins immediately at their login time.
     - If they arrive within 30 minutes after scheduled shift start, they are clocked in with lateness recorded.
-    - If they arrive > 30 minutes after scheduled start, they missed the shift window and are considered ABSENT."""
+    - If they arrive > 30 minutes after scheduled start, they missed the shift window and are considered ABSENT.
+    Nobody is clocked in without a shift today at a branch: signing in on a day off, or to check the app from
+    home, is not starting work. This all runs in a savepoint, so if anything here fails the sign-in still goes
+    ahead (on PostgreSQL a failed statement would otherwise abort the whole sign-in)."""
+    user_id = user["id"]
+    org_id = user.get("org_id")
+    if not org_id:
+        return None
     try:
-        user_id = user["id"]
-        org_id = user.get("org_id")
-        if not org_id:
-            return None
+        with db.savepoint():
+            # Clean up any overdue shifts first
+            auto_mark_absent_overdue_shifts(db, org_id)
 
-        # Clean up any overdue shifts first
-        auto_mark_absent_overdue_shifts(db, org_id)
+            # Check if user is an active employee
+            emp = db.one("SELECT status FROM employee WHERE user_id = ? AND org_id = ?", (user_id, org_id))
+            if not emp or emp["status"] != "ACTIVE":
+                return None
 
-        # Check if user is an active employee
-        emp = db.one("SELECT e.*, u.home_branch_id FROM employee e JOIN app_user u ON u.id = e.user_id WHERE e.user_id = ? AND e.org_id = ?", (user_id, org_id))
-        if not emp or emp["status"] != "ACTIVE":
-            return None
+            # Only someone with a shift planned for today, at a branch
+            shift = db.one("""SELECT branch_id FROM schedule_entry WHERE employee_id = ? AND org_id = ? AND work_date = ?
+                              AND status <> 'CANCELLED' AND branch_id IS NOT NULL LIMIT 1""", (user_id, org_id, business_date()))
+            if not shift:
+                return None
 
-        # If already clocked in today, nothing to do
-        if db.scalar("SELECT 1 FROM attendance_record WHERE employee_id = ? AND status = 'CLOCKED_IN'", (user_id,)):
-            return None
+            # If already clocked in, nothing to do
+            if db.scalar("SELECT 1 FROM attendance_record WHERE employee_id = ? AND status = 'CLOCKED_IN'", (user_id,)):
+                return None
 
-        now_dt = datetime.now(timezone.utc)
-        target_branch = branch_id or emp.get("branch_id") or user.get("home_branch_id")
-        actor = Actor.load(db, user_id, target_branch)
-        return clock_in(db, actor, user_id, at=now_dt.isoformat())
-    except Exception as e:
+            actor = Actor.load(db, user_id, branch_id or shift["branch_id"])
+            return clock_in(db, actor, user_id, at=datetime.now(timezone.utc).isoformat())
+    except Exception as e:  # noqa: BLE001 — clocking in is a convenience: it must never stop someone signing in
         import logging
-        logging.getLogger("eirsha.auth").info("auto_clock_in_on_login for %s: %s", user.get("id"), e)
+        logging.getLogger("eirsha.auth").warning("auto clock-in skipped for %s: %s", user_id, e)
         return None
 
 

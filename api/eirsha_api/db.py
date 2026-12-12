@@ -133,6 +133,25 @@ class Db:
                 raise
             self.conn.execute("COMMIT")
 
+    @contextmanager
+    def savepoint(self) -> Iterator["Db"]:
+        """An optional step inside a transaction: if it fails, only its own changes are undone and the
+        transaction goes on. Needed on PostgreSQL, where one failed statement otherwise aborts the whole
+        transaction and every later statement fails ("current transaction is aborted")."""
+        if self.dialect == "postgres":
+            with self.conn.transaction():          # inside a transaction psycopg makes this a SAVEPOINT
+                yield self
+        else:
+            name = f"sp_{secrets.token_hex(4)}"
+            self.conn.execute(f"SAVEPOINT {name}")
+            try:
+                yield self
+            except BaseException:
+                self.conn.execute(f"ROLLBACK TO {name}")
+                self.conn.execute(f"RELEASE {name}")
+                raise
+            self.conn.execute(f"RELEASE {name}")
+
     def lock(self, table: str, **key: Any) -> None:
         """Hold one row until this transaction ends: a second request for the same row waits, then sees the
         first one's result (two payments for one bill, two changes to one stock item at the same moment).

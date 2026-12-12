@@ -674,7 +674,7 @@ def test_no_master_password_and_owner_not_on_payroll(db: Db) -> None:
 
 def test_auto_clock_in_and_absent_policy(db: Db) -> None:
     meron = who(db, "Meron Girma")
-    d0 = date.today()
+    d0 = date.fromisoformat(s.business_date())     # today in Addis Ababa, the day the sign-in clock-in looks at
     # 1. Early clock-in test: scheduled EVENING (14:00), arrives at 13:30 (30 min early)
     db.insert("schedule_entry", {"id": "sch-early", "org_id": "STORE-01", "branch_id": BOLE, "employee_id": meron.user_id,
                                  "work_date": d0.isoformat(), "shift_code": "EVENING", "status": "PUBLISHED"})
@@ -682,20 +682,20 @@ def test_auto_clock_in_and_absent_policy(db: Db) -> None:
     a_early = s.clock_in(db, meron, meron.user_id, at_early.isoformat())
     assert a_early["status"] == "CLOCKED_IN"
     assert a_early["late_minutes"] == 0
-    assert "10:30" in a_early["clock_in"] or "13:30" in str(datetime.fromisoformat(a_early["clock_in"]).astimezone(s.ADDIS))
+    assert s._dt(a_early["clock_in"]).astimezone(s.ADDIS).strftime("%H:%M") == "13:30"   # text on SQLite, a datetime on PostgreSQL
 
     # Reset attendance for next test
-    db.conn.execute("DELETE FROM attendance_record WHERE employee_id = ?", (meron.user_id,))
+    db.execute("DELETE FROM attendance_record WHERE employee_id = ?", (meron.user_id,))
 
     # 2. Arrives within 30-min interval: arrives at 14:15 (15 min late)
     at_late = datetime(d0.year, d0.month, d0.day, 14, 15, tzinfo=s.ADDIS)
     a_late = s.clock_in(db, meron, meron.user_id, at_late.isoformat())
     assert a_late["status"] == "CLOCKED_IN"
     assert a_late["late_minutes"] == 15
-    assert "11:15" in a_late["clock_in"] or "14:15" in str(datetime.fromisoformat(a_late["clock_in"]).astimezone(s.ADDIS))
+    assert s._dt(a_late["clock_in"]).astimezone(s.ADDIS).strftime("%H:%M") == "14:15"
 
     # Reset attendance for next test
-    db.conn.execute("DELETE FROM attendance_record WHERE employee_id = ?", (meron.user_id,))
+    db.execute("DELETE FROM attendance_record WHERE employee_id = ?", (meron.user_id,))
 
     # 3. Arrives > 30 min late: arrives at 14:45 (> 30 min late for 14:00 shift) -> marked ABSENT
     at_absent = datetime(d0.year, d0.month, d0.day, 14, 45, tzinfo=s.ADDIS)
@@ -704,10 +704,25 @@ def test_auto_clock_in_and_absent_policy(db: Db) -> None:
     assert a_absent["clock_in"] is None
 
     # 4. Auto clock-in on login
-    db.conn.execute("DELETE FROM attendance_record WHERE employee_id = ?", (meron.user_id,))
+    db.execute("DELETE FROM attendance_record WHERE employee_id = ?", (meron.user_id,))
     u = db.one("SELECT * FROM app_user WHERE id = ?", (meron.user_id,))
     s_clock = s.auto_clock_in_on_login(db, u, BOLE)
     assert s_clock is not None
+
+
+def test_sign_in_clocks_in_only_with_a_shift_today(db: Db) -> None:
+    """24 Nov: every sign-in clocked the person in, even on a day off or from home with no shift planned."""
+    hanna = who(db, "Hanna Tesfaye")                       # branch manager
+    today = s.business_date()
+    db.execute("DELETE FROM schedule_entry WHERE employee_id = ? AND work_date = ?", (hanna.user_id, today))
+    u = db.one("SELECT * FROM app_user WHERE id = ?", (hanna.user_id,))
+    assert s.auto_clock_in_on_login(db, u, BOLE) is None
+    assert not db.scalar("SELECT 1 FROM attendance_record WHERE employee_id = ? AND work_date = ?", (hanna.user_id, today))
+    # with a shift today she is clocked in (or marked absent, if she signs in too late for it)
+    db.insert("schedule_entry", {"id": "sch-hanna", "org_id": "STORE-01", "branch_id": BOLE, "employee_id": hanna.user_id,
+                                 "work_date": today, "shift_code": "EVENING", "status": "PUBLISHED"})
+    rec = s.auto_clock_in_on_login(db, u, BOLE)
+    assert rec and rec["status"] in ("CLOCKED_IN", "ABSENT"), rec
 
 
 # ---- sign-in routes (they need FastAPI; without it only the services above are tested)
@@ -775,6 +790,33 @@ def test_wrong_pins_lock_the_staff_code(db: Db) -> None:
 
 
 test_wrong_pins_lock_the_staff_code.own_tx = True    # type: ignore[attr-defined]
+
+
+def test_sign_in_survives_a_failed_clock_in(db: Db) -> None:
+    """24 Nov: the Accountant (no home branch) got error 500 at every sign-in on PostgreSQL. The automatic clock-in
+    failed inside the database, the error was hidden, and the aborted transaction then broke the sign-in itself."""
+    r = _routes()
+    if not r:
+        return
+    routes, auth, _ = r
+    acc = db.one("SELECT * FROM app_user WHERE role_code = 'ACCOUNTANT' AND deleted_at IS NULL ORDER BY id LIMIT 1")
+    db.update("app_user", {"id": acc["id"]}, {"password_hash": auth.hash_secret("books-2026")})
+    out = routes.login(routes.PasswordLogin(username=acc["username"], password="books-2026"), db)
+    assert out["accessToken"] and "clockIn" not in out     # no shift today: signed in, not clocked in
+    # a shift today and a clock-in that fails in the database: the sign-in still goes through
+    db.insert("schedule_entry", {"id": "sch-acc", "org_id": acc["org_id"], "branch_id": BOLE, "employee_id": acc["id"],
+                                 "work_date": s.business_date(), "shift_code": "DAY", "status": "PUBLISHED"})
+    real = s.clock_in
+    s.clock_in = lambda d, *a, **k: d.execute("INSERT INTO attendance_record (id) VALUES (NULL)")    # type: ignore[assignment]
+    try:
+        out = routes.login(routes.PasswordLogin(username=acc["username"], password="books-2026"), db)
+    finally:
+        s.clock_in = real
+    assert out["accessToken"]
+    assert db.scalar("SELECT count(*) FROM auth_session WHERE user_id = ?", (acc["id"],)) == 2
+
+
+test_sign_in_survives_a_failed_clock_in.own_tx = True    # type: ignore[attr-defined]
 
 
 # ---- two requests at the same moment
@@ -860,8 +902,8 @@ TESTS = [test_pos_to_kds_to_zreport, test_purchase_review_bill_withholding, test
          test_ingredients_used_flow, test_new_ingredient_list, test_dispatch_settles_purchases,
          test_reset_keeps_setup_and_one_login, test_branch_chooses_its_stock,
          test_no_master_password_and_owner_not_on_payroll, test_auto_clock_in_and_absent_policy,
-         test_sign_in_has_no_shortcuts, test_wrong_pins_lock_the_staff_code,
-         test_one_payment_per_bill_at_a_time, test_stock_changes_are_not_lost]
+         test_sign_in_clocks_in_only_with_a_shift_today, test_sign_in_has_no_shortcuts, test_wrong_pins_lock_the_staff_code,
+         test_sign_in_survives_a_failed_clock_in, test_one_payment_per_bill_at_a_time, test_stock_changes_are_not_lost]
 
 if __name__ == "__main__":
     failed = 0
