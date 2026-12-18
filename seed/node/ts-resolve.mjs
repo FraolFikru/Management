@@ -1,3 +1,7 @@
+/* Node module-resolve hook used by `make seed-export`.
+   Lets plain Node import the frontends' TypeScript seed files directly:
+   extension-less relative imports resolve to .ts (or /index.ts), and CSS
+   imports become empty modules. Registered by seed/node/register.mjs. */
 import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 export async function resolve(spec, ctx, next) {

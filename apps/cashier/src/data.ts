@@ -1,3 +1,11 @@
+/* =========================================================
+   Cashier app: menu model and demo menu.
+
+   Demo mode sells from the menu below. In live mode the branch
+   menu and prices come from the backend (api.ts → loadMenu) and
+   replace these entries. Prices include VAT (VAT_RATE).
+   ========================================================= */
+
 import type { Lang } from './i18n';
 
 export type CategoryId = 'mains' | 'breakfast' | 'drinks' | 'sides';

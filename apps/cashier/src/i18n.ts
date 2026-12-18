@@ -1,3 +1,8 @@
+/* =========================================================
+   Cashier app: interface text in English, Amharic and Afaan Oromoo.
+   The chosen language is kept on this device.
+   ========================================================= */
+
 export type Lang = 'en' | 'am' | 'om';
 export const LANGS: Lang[] = ['en', 'am', 'om'];
 

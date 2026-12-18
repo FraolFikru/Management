@@ -1,4 +1,7 @@
-"""SEER API — one backend for the seven frontends.
+"""SEER API: one FastAPI backend for all nine SEER apps.
+
+The package keeps its first project name (eirsha_api) and EIRSHA_* settings;
+renaming them would break existing deployments.
 
     pip install -r api/requirements.txt
     EIRSHA_DATABASE_URL=postgresql:///eirsha  uvicorn eirsha_api.main:app --app-dir api

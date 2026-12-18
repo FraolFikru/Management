@@ -1,3 +1,13 @@
+/* =========================================================
+   SEER · Cashier app: entry point.
+
+   The till: build an order from the menu, take payment
+   (Cash / Telebirr / CBE Birr), then send it to the kitchen.
+   Also pays the table bills raised from the Waiter app.
+   Checkout order in live mode: create order → pay → send to
+   kitchen; a failed payment is retried on the same order.
+   ========================================================= */
+
 import './style.css';
 import {
   CATEGORIES, MENU, VAT_RATE, CASHIER_NAME, TABLE_COUNT, FIRST_CHECK_NO,

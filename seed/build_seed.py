@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Turn the seven frontends' exported seed JSON into portable Eirsha Ops SQL.
+"""Turn the frontends' exported seed JSON into portable SEER seed SQL.
 
     python3 -I seed/build_seed.py <json-dir> <out-dir>
 

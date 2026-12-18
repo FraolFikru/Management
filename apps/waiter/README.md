@@ -1,6 +1,20 @@
-# Eirsha · Waiter
+# SEER · Waiter
 
-Phone-first table service for floor staff. Same backend as every other Eirsha app.
+Phone-first table service for floor staff. Waiters take orders at the table and send them to the kitchen;
+the cashier takes the final payment.
+
+**Used by:** waiters, cashiers (Bill filter), managers and admins. **Talks to:** `/floor`, `/auth` and the
+live-update socket `/ws?topics=floor`.
+
+## Run
+
+```bash
+cp .env.example .env      # VITE_API_URL=https://eirsha-api.onrender.com
+npm install
+npm run dev
+```
+
+The Waiter app has no offline demo: it always needs `VITE_API_URL`.
 
 ## Screens
 
@@ -14,21 +28,21 @@ Phone-first table service for floor staff. Same backend as every other Eirsha ap
 
 ## Who does what
 
-- **Waiter** owns the table: opens it, orders, sends courses, marks served, asks for the bill. May take Telebirr / CBE Birr at the table, never cash.
-- **Cashier** (Sales staff) signs in to the same app, opens the **Bill** filter and takes the payment, cash included. They cannot change the order.
-- **Manager / Admin** sees every table and can act on any of them; sets up and renames tables.
+- **Waiter** owns the table: opens it, orders, sends courses, marks served, asks for the bill. May take
+  Telebirr / CBE Birr at the table, never cash.
+- **Cashier** (sales staff) opens the **Bill** filter and takes the payment, cash included, but cannot change the order.
+- **Manager / Admin** sees every table, can act on any of them, and sets up and renames tables.
 
-## Table status (worked out by the backend, most urgent first)
+## Table and item states (worked out by the backend)
 
-`BILL` bill asked for → `READY` food waiting in the kitchen → `IN_KITCHEN` → `SERVED` → `SEATED` → `FREE`
-
-Item state: `HELD` (on the check, not fired) → `SENT` → `PREPARING` → `READY` → `SERVED`, or `VOIDED`.
+Table, most urgent first: `BILL` → `READY` (food waiting) → `IN_KITCHEN` → `SERVED` → `SEATED` → `FREE`.
+Item: `HELD` (on the check, not fired) → `SENT` → `PREPARING` → `READY` → `SERVED`, or `VOIDED`.
 
 ## Poor network
 
-Dishes are picked on the phone first, so taking an order never waits. Every write goes through a queue kept on
-the phone and is retried with the same Idempotency key until the server answers; the menu and the last floor are
-cached. The floor updates live over the backend's WebSocket (`/ws?topics=floor`) with polling underneath.
+Dishes are picked on the phone first, so taking an order never waits. Every write goes through a queue kept
+on the phone and is retried with the same idempotency key until the server answers; the menu and the last
+floor are cached. The floor updates live over the WebSocket, with polling underneath.
 
 ## API (all under `/floor`, see `api/eirsha_api/routes/floor.py`)
 
@@ -36,25 +50,31 @@ cached. The floor updates live over the backend's WebSocket (`/ws?topics=floor`)
 `POST /floor/orders/{id}/items|fire|served|bill|transfer|payments|close` · `PUT /floor/orders/{id}` ·
 `POST /floor/lines/{id}/remove` · `POST /floor/tables` · `PUT /floor/tables/{id}` · `POST /auth/staff-pin`
 
-## Run
-
-    cp .env.example .env      # VITE_API_URL=https://eirsha-api.onrender.com
-    npm install && npm run dev
-
-Deploy on Vercel as `eirsha-waiter`, root directory `apps/waiter`.
-
 ## Install on a phone
 
-The Waiter is an installable web app (PWA). Open the deployed address in Chrome on Android and choose
-**Install on this phone** on the sign-in screen (or Chrome menu → Install app). On iPhone, open it in Safari,
-tap Share, then **Add to Home Screen**. It then opens full screen from its own icon and starts without a signal;
-orders taken offline are queued and sent when the connection returns. It needs HTTPS (Vercel provides it).
+The app is an installable web app (PWA). In Chrome on Android, choose **Install on this phone** on the
+sign-in screen (or Chrome menu → Install app). On iPhone, open it in Safari, tap Share, then **Add to Home
+Screen**. It opens full screen and starts without a signal; orders taken offline are sent when the
+connection returns. It needs HTTPS (Vercel provides it).
 
-## Android app
+## Android build
 
-`.github/workflows/android-apps.yml` packages this app with Capacitor and builds an APK on GitHub whenever
-`apps/waiter` changes on `main` (or when run by hand from the Actions tab, where the server address can be changed).
-The APK is published as the **waiter-android** release: open it on the phone, download `SEER-Waiter.apk`, install.
-The app carries its own screens, so it does not need the Vercel site; it talks to the SEER server directly.
-It is a test build: each build is signed with a fresh key, so remove the old app before installing a newer one.
-A Play Store version needs a Google developer account and a permanent signing key.
+`.github/workflows/android-apps.yml` packages the app with Capacitor and builds an APK whenever `apps/waiter`
+changes on `main` (or by hand from the Actions tab, where the server address can be changed). The APK is
+published as the **waiter-android** release (`SEER-Waiter.apk`). It carries its own screens and talks to
+the SEER server directly. Each build is signed with a fresh key, so remove the old app before installing a
+newer one; a Play Store release needs a permanent signing key.
+
+## Structure
+
+```
+src/
+  main.ts      sign-in, rendering, inputs and taps
+  store.ts     floor, orders, drafts and the offline write queue
+  ui.ts        screens and sheets
+  api.ts       /floor and /auth calls
+  types.ts     tables, orders, menu, drafts
+  i18n.ts      English / Amharic / Afaan Oromoo text
+  install.ts   "Install on this phone"
+  help.ts, refresh.ts, support.ts, wake.ts, style.css
+```

@@ -1,4 +1,4 @@
-"""Cross-module business flows — the connection points between the seven frontends.
+"""Cross-module business flows: the connection points between the SEER apps.
 
 Every public function:
   * runs inside the caller's transaction (`with db.tx(): ...`),

@@ -1,4 +1,4 @@
-# Eirsha Ops — build & check the database artefacts.
+# SEER: build and check the database artefacts (schema, seed, tests).
 FRONTENDS ?= apps                  # the frontends in this repo (apps/sales, apps/manager, …)
 PG        ?= postgresql:///eirsha  # psql connection string
 SQLITE_DB ?= eirsha.db

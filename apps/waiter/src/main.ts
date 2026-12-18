@@ -1,3 +1,12 @@
+/* =========================================================
+   SEER · Waiter app: entry point.
+
+   Phone-first table service. Wires sign-in, rendering, inputs
+   and taps to the store (store.ts), which queues changes and
+   sends them to the /floor API, so orders survive a dropped
+   connection.
+   ========================================================= */
+
 import { startAutoRefresh } from "./refresh";
 import "./style.css";
 import { initHelp } from "./help";

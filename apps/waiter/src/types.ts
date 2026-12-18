@@ -1,3 +1,6 @@
+/* Shared types of the Waiter app: tables, orders, menu and drafts,
+   in the shapes the /floor API returns. */
+
 export type Lang = "en" | "am" | "om";
 export type Names = Record<Lang, string>;
 

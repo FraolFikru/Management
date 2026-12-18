@@ -1,3 +1,12 @@
+/* =========================================================
+   SEER · Owner app: entry point.
+
+   Owns the shell (sidebar, top bar, settings), the page router
+   and the Dashboard, Analytics, Transactions and Budgets pages.
+   Owners, System Admins, Goals, Investments and Reports live in
+   their own modules (owners.ts, admins.ts, planning.ts).
+   ========================================================= */
+
 import "./style.css";
 import {
   budgetPeriod,

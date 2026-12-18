@@ -1,3 +1,13 @@
+/* =========================================================
+   Owner app: data model and demo data.
+
+   Types and the in-memory collections every page reads from.
+   Demo mode (no VITE_API_URL) shows the sample figures below;
+   live mode (live.ts) replaces their contents with the real
+   figures from /owner/bootstrap, keeping the same objects so
+   the pages need no changes.
+   ========================================================= */
+
 export type Status = "Success" | "Pending" | "Failed";
 export type Category = "Food Cost" | "Labor" | "Utilities" | "Rent" | "Marketing" | "Supplies";
 /** transactions also carry money coming in */
