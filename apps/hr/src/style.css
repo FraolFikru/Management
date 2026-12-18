@@ -1323,3 +1323,6 @@ b, strong { font-weight: 600; }
 :root[data-theme="light"] .role-tag.r-admin { color: #6d5f72; background: #f1eef2; }
 :root[data-theme="light"] .role-tag.r-branch_manager { color: #4f5966; background: #eef0f2; }
 :root[data-theme="light"] .role-tag.r-inventory_clerk { color: #3f625b; background: #e9f1ef; }
+
+/* buttons this account may not use are hidden (main.ts → hideForbidden) */
+[data-action][hidden] { display: none !important; }

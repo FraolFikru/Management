@@ -103,6 +103,8 @@ export async function signOut(): Promise<void> {
 export interface Bootstrap {
   /** null = this account can't use the HR app */
   role: string | null;
+  /** the HR permissions this account holds (hr.staff_manage, hr.payroll_approve…) */
+  permissions?: string[];
   isOwner?: boolean;
   /** the signed-in person (the Owner isn't on the staff list) */
   me?: EmployeeProfile | null;

@@ -781,13 +781,27 @@ def decide_leave(lid: str, body: LeaveDecisionIn, p: Principal = Depends(require
 HR_ROLE_OK = {"HR_OFFICER", "ADMIN", "OWNER", "BRANCH_MANAGER"}
 
 
+def _my_branches(db: Db, p: Principal) -> set[str] | None:
+    """The branches this person may see in HR, or None for every branch (Owner, Admin, HR officer…).
+    Same rule as /auth/me: their own branch plus any branch they hold a role in."""
+    scope = db.scalar("SELECT scope FROM role WHERE code = ?", (p.actor.role,))
+    if scope == "ORG":
+        return None
+    ids = {r["id"] for r in db.all("""SELECT id FROM branch WHERE org_id = ? AND deleted_at IS NULL
+                                       AND (id = ? OR id IN (SELECT branch_id FROM user_branch_role WHERE user_id = ?))""",
+                                    (p.actor.org_id, p.actor.branch_id, p.actor.user_id))}
+    return ids
+
+
 @router.get("/bootstrap")
 def hr_bootstrap(p: Principal = Depends(require("hr.view")), db: Db = Depends(get_db)):
     org = p.actor.org_id
     s.auto_mark_absent_overdue_shifts(db, org)
     iso = s._iso
     since = (date.fromisoformat(s.business_date()) - timedelta(days=42)).isoformat()
-    branches = [{"id": b["id"], "name": b["name"]} for b in db.all("SELECT id, name FROM branch WHERE org_id = ? AND deleted_at IS NULL ORDER BY name", (org,))]
+    mine = _my_branches(db, p)
+    branches = [{"id": b["id"], "name": b["name"]} for b in db.all("SELECT id, name FROM branch WHERE org_id = ? AND deleted_at IS NULL ORDER BY name", (org,))
+                if mine is None or b["id"] in mine]
     employees = []
     for u in db.all("""SELECT u.*, e.hire_date, e.pay_type, e.hourly_rate, e.monthly_salary, e.status AS emp_status, e.employee_no
                        FROM app_user u LEFT JOIN employee e ON e.user_id = u.id
@@ -798,6 +812,8 @@ def hr_bootstrap(p: Principal = Depends(require("hr.view")), db: Db = Depends(ge
                           "branchId": u["home_branch_id"] or (branches[0]["id"] if branches else ""), "status": "ACTIVE" if active else "INACTIVE",
                           "hireDate": str(u["hire_date"] or u["created_at"])[:10], "payType": u["pay_type"] or "HOURLY",
                           "staffNo": u["employee_no"] or u["staff_code"] or ""})
+    if mine is not None:                            # a branch manager sees only the staff of their own branch(es)
+        employees = [e for e in employees if e["branchId"] in mine]
     names = {e["id"]: e["fullName"] for e in employees}
     schedule = [{"id": r["id"], "employeeId": r["employee_id"], "date": str(r["work_date"])[:10], "shift": r["shift_code"]}
                 for r in db.all("SELECT * FROM schedule_entry WHERE org_id = ? AND work_date >= ? AND status <> 'CANCELLED'", (org, since))]
@@ -892,7 +908,14 @@ def hr_bootstrap(p: Principal = Depends(require("hr.view")), db: Db = Depends(ge
     me = {"id": mu["id"], "fullName": mu["full_name"], "role": mu["role_code"], "phone": mu["phone"] or "", "email": mu["email"] or "",
           "hourlyRate": 0, "branchId": mu["home_branch_id"] or (branches[0]["id"] if branches else ""), "status": "ACTIVE",
           "hireDate": str(mu["created_at"])[:10], "payType": "MONTHLY", "staffNo": ""} if mu else None
-    return {"role": p.actor.role if p.actor.role in HR_ROLE_OK else None, "isOwner": p.actor.role == "OWNER", "me": me,
+    if mine is not None:
+        staff = set(names)
+        schedule = [r for r in schedule if r["employeeId"] in staff]
+        attendance = [a for a in attendance if a["employeeId"] in staff]
+        logs = [l for l in logs if l["employeeId"] in staff]
+        payroll = [r for r in payroll if r.get("branchId") in mine]
+        leaves = [lv for lv in leaves if lv["branchId"] in mine or lv["employeeId"] in staff]
+    return {"role": p.actor.role if p.actor.role in HR_ROLE_OK else None, "permissions": sorted(c for c in p.permissions if c.startswith("hr.")), "isOwner": p.actor.role == "OWNER", "me": me,
             "branch": my_branch, "branches": branches, "employees": employees,
             "schedule": schedule, "attendance": attendance, "logs": logs, "payroll": payroll,
             "availableMonths": available_months, "shiftTemplates": shift_templates, "leaves": leaves}

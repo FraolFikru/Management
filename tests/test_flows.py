@@ -275,7 +275,8 @@ def test_hr_attendance_payroll_finance(db: Db) -> None:
     a = s.clock_out(db, hanna, meron.user_id, at_out.isoformat())
     assert D(a["overtime_hours"]) == Decimal("0.80") and D(a["overtime_multiplier"]) == Decimal("1.75"), a   # 8.8 h worked
     month = d0.isoformat()[:7]
-    run = s.calculate_payroll(db, hanna, month, BOLE, today=f"{month}-28")
+    last_day = (date(d0.year + d0.month // 12, d0.month % 12 + 1, 1) - timedelta(days=1)).isoformat()   # the shift can be on the 29th–31st
+    run = s.calculate_payroll(db, hanna, month, BOLE, today=last_day)
     slip = db.one("SELECT * FROM payslip WHERE payroll_run_id = ? AND employee_id = ?", (run["id"], meron.user_id))
     # Meron: HOURLY 42 ETB → base 8 h × 42 = 336; OT 0.8 × 42 × 1.75 = 58.80
     assert D(slip["base_pay"]) == Decimal("336.00") and D(slip["overtime_pay"]) == Decimal("58.80"), slip
@@ -887,6 +888,31 @@ def test_stock_changes_are_not_lost(db: Db) -> None:
 test_stock_changes_are_not_lost.own_tx = True    # type: ignore[attr-defined]
 
 
+def test_hr_shows_only_my_branch(db: Db) -> None:
+    """A branch manager's HR app lists only their branch and its staff, and says which HR actions they may use."""
+    try:
+        from eirsha_api.auth import Principal
+        from eirsha_api.routes import hr
+    except ModuleNotFoundError:
+        return                                        # FastAPI not installed: route not testable here
+
+    def boot(actor: s.Actor) -> dict:
+        perms = frozenset(r["permission_code"] for r in db.all(
+            """SELECT permission_code FROM v_user_permission WHERE user_id = ?
+               AND (branch_id = ? OR branch_id IS NULL OR (SELECT scope FROM role WHERE code = ?) = 'ORG')""",
+            (actor.user_id, actor.branch_id, actor.role)))
+        return hr.hr_bootstrap(Principal(actor, "test", perms), db)
+
+    b = boot(who(db, "Hanna Tesfaye"))
+    assert [x["id"] for x in b["branches"]] == [BOLE], b["branches"]
+    assert b["employees"] and all(e["branchId"] == BOLE for e in b["employees"])
+    assert all(a["employeeId"] in {e["id"] for e in b["employees"]} for a in b["attendance"])
+    assert "hr.view" in b["permissions"] and "hr.staff_manage" not in b["permissions"]   # no Deactivate / Add employee
+    a = boot(who(db, "Abebe Kebede"))                 # System Admin: every branch, and may manage staff
+    assert len(a["branches"]) > 1 and "hr.staff_manage" in a["permissions"]
+    assert len(a["employees"]) > len(b["employees"])
+
+
 def fails(f, exc) -> None:
     """f must be refused with exc."""
     try:
@@ -903,7 +929,8 @@ TESTS = [test_pos_to_kds_to_zreport, test_purchase_review_bill_withholding, test
          test_reset_keeps_setup_and_one_login, test_branch_chooses_its_stock,
          test_no_master_password_and_owner_not_on_payroll, test_auto_clock_in_and_absent_policy,
          test_sign_in_clocks_in_only_with_a_shift_today, test_sign_in_has_no_shortcuts, test_wrong_pins_lock_the_staff_code,
-         test_sign_in_survives_a_failed_clock_in, test_one_payment_per_bill_at_a_time, test_stock_changes_are_not_lost]
+         test_sign_in_survives_a_failed_clock_in, test_one_payment_per_bill_at_a_time, test_stock_changes_are_not_lost,
+         test_hr_shows_only_my_branch]
 
 if __name__ == "__main__":
     failed = 0

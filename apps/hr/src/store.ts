@@ -120,6 +120,10 @@ export const user = (): EmployeeProfile => {
 let signedInLive = false;
 let _isOwner = false;
 export const isOwner = (): boolean => _isOwner;
+/** The HR permissions of the signed-in account; null = not known (demo mode or an older server): allow everything. */
+let _perms: Set<string> | null = null;
+/** May this account do it? The server checks too; this only hides buttons it would refuse. */
+export const can = (code: string): boolean => !isLive || _perms === null || _perms.has(code);
 export const signedIn = (): boolean => !isLive || signedInLive;
 
 let syncError: (message: string) => void = () => {};
@@ -186,6 +190,7 @@ export async function loadFromBackend(): Promise<void> {
   queues.clear();
   state.userId = u.id;
   _isOwner = Boolean(b.isOwner || (u && u.role === "OWNER"));
+  _perms = Array.isArray(b.permissions) ? new Set(b.permissions) : null;
   if (!BRANCHES.some((x) => x.id === state.branch)) state.branch = b.branch || BRANCHES[0]?.id || "";
   setActiveBranch(state.branch);
   signedInLive = true;

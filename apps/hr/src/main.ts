@@ -12,7 +12,7 @@ import type { ViewId } from "./types";
 import { isLanguage, setLanguage, t } from "./i18n";
 import { BRANCHES } from "./catalog";
 import { today } from "./format";
-import { HR_USERS, loadFromBackend, onSyncError, savePrefs, signOut, signedIn, state, syncing, user } from "./store";
+import { HR_USERS, can, loadFromBackend, onSyncError, savePrefs, signOut, signedIn, state, syncing, user } from "./store";
 import { startAutoRefresh } from "./refresh";
 import { isLive, sessionUser, setActiveBranch, signIn as apiSignIn, signOut as apiSignOut } from "./api";
 import { $ } from "./ui/dom";
@@ -167,12 +167,29 @@ const ACTIONS: ActionMap = {
 
 /* ---------- events ---------- */
 
+/* Buttons that need a permission. The server refuses them anyway; hiding them
+   means nobody sees a button that can only fail ("Not saved: no access"). */
+const NEEDS: Record<string, string> = {
+  "add-employee": "hr.staff_manage", "edit-employee": "hr.staff_manage", "profile-edit": "hr.staff_manage",
+  "toggle-status": "hr.staff_manage", "profile-leave": "hr.staff_manage",
+  "add-attendance": "hr.attendance_manage", "edit-attendance": "hr.attendance_manage", "mark-absent": "hr.attendance_manage",
+  "cell-menu": "hr.schedule_manage", "cell-set": "hr.schedule_manage", "copy-week": "hr.schedule_manage",
+  "pay-approve": "hr.payroll_approve", "pay-reopen": "hr.payroll_approve",
+  "add-log": "hr.performance_log", "profile-log": "hr.performance_log", "log-delete": "hr.performance_log",
+};
+const allowed = (el: HTMLElement): boolean => { const need = NEEDS[el.dataset.action ?? ""]; return !need || can(need); };
+function hideForbidden(root: ParentNode = document): void {
+  root.querySelectorAll<HTMLElement>("[data-action]").forEach((el) => { if (!allowed(el)) el.hidden = true; });
+}
+new MutationObserver(() => hideForbidden()).observe(document.body, { childList: true, subtree: true });
+
 document.addEventListener("click", (e) => {
   const target = e.target as HTMLElement;
   if (state.userMenu && !target.closest(".user-wrap")) { state.userMenu = false; renderTopbar(); }
   const el = target.closest<HTMLElement>("[data-action]");
   if (isMenuOpen() && !target.closest(".cell-menu") && el?.dataset.action !== "cell-menu") closeCellMenu();
   if (!el) return;
+  if (!allowed(el)) { e.preventDefault(); return; }
   const fn = ACTIONS[el.dataset.action ?? ""];
   if (!fn) return;
   e.preventDefault();
